@@ -15,7 +15,6 @@ Larger features, or ones fewer people need.
 **Windows, tabs and splits**
 
 - Drag a split to rearrange it, or into another tab or window.
-- On quit, step through the windows with programs still running instead of asking once.
 
 **macOS**
 

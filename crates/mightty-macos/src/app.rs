@@ -90,6 +90,9 @@ struct App {
     /// to give the keys back to when it hides.
     quick: Option<Id>,
     quick_return: Id,
+    /// Going through windows before quitting: the quick terminal stays
+    /// up while asked about, though its alert takes the keys.
+    reviewing: bool,
 }
 
 /// A tab, pane or window closed, to bring back.
@@ -851,6 +854,7 @@ pub fn run(config: Config) -> io::Result<()> {
             bars: Vec::new(),
             quick: None,
             quick_return: NIL,
+            reviewing: false,
             banners: Vec::new(),
             rich_banners: Vec::new(),
             rich_rate: Vec::new(),
@@ -2841,6 +2845,55 @@ impl App {
         }
     }
 
+    /// The windows to ask about before quitting, front to back: each with
+    /// what to tell the user, and a pane in it still running, to show.
+    fn windows_to_ask_about(&self) -> Vec<(Id, String, Option<PaneId>)> {
+        // SAFETY: main thread; documented signatures.
+        let ordered: Vec<Id> = unsafe {
+            let ns_app: Id = msg!(class(c"NSApplication"), c"sharedApplication");
+            let windows: Id = msg!(ns_app, c"orderedWindows");
+            let count: usize = msg!(windows, c"count");
+            (0..count)
+                .map(|i| msg!(windows, c"objectAtIndex:", i))
+                .collect()
+        };
+        // Front to back, then those not on screen (minimized, hidden).
+        let mut windows: Vec<Id> = ordered
+            .into_iter()
+            .filter(|w| self.open.contains(w))
+            .collect();
+        let unseen: Vec<Id> = self
+            .open
+            .iter()
+            .copied()
+            .filter(|w| !windows.contains(w))
+            .collect();
+        windows.extend(unseen);
+        windows
+            .into_iter()
+            .filter_map(|window| {
+                let surfaces: Vec<&Surface> = self
+                    .surfaces
+                    .iter()
+                    .filter(|s| s.window == window)
+                    .collect();
+                if surfaces.is_empty() {
+                    return None;
+                }
+                let views: Vec<Id> = surfaces.iter().map(|s| s.view).collect();
+                let question = self.close_question(&views)?;
+                let running = surfaces
+                    .iter()
+                    .find(|s| {
+                        s.pane.is_alive()
+                            && !matches!(s.pane.status(), Status::Idle | Status::Exited)
+                    })
+                    .map(|s| s.pane.id);
+                Some((window, question, running))
+            })
+            .collect()
+    }
+
     /// Ends `closed`'s pane unless another surface shows it.
     fn release_pane(&mut self, closed: &Surface) {
         let held = self
@@ -4005,6 +4058,7 @@ fn show_about() {
 /// NSAlertFirstButtonReturn: "Close".
 const ALERT_FIRST_BUTTON: isize = 1000;
 const ALERT_SECOND_BUTTON: isize = 1001;
+const ALERT_THIRD_BUTTON: isize = 1002;
 /// After the user denies a program the clipboard, its pane's next requests
 /// are refused without asking for this long, so it can't keep asking.
 const CLIPBOARD_REFUSED_FOR: Duration = Duration::from_secs(60);
@@ -4062,6 +4116,92 @@ unsafe fn close_alert(title: &str, detail: &str) -> Id {
         let _: Id = msg!(alert, c"addButtonWithTitle:", nsstring("Cancel"));
         alert
     }
+}
+
+/// Before quitting: shows each of `windows` in turn and asks whether to
+/// close it or keep it open. True if every one was closed, so quitting
+/// can go on; once one is kept, the rest are still asked about, and
+/// Mightty stays open.
+///
+/// # Safety
+/// Main thread, outside `with_app`: closing a window calls back into it.
+unsafe fn review_windows(windows: Vec<(Id, String, Option<PaneId>)>) -> bool {
+    with_app(|app| app.reviewing = true);
+    // SAFETY: as this function's.
+    let all_closed = unsafe { review_each(windows) };
+    with_app(|app| app.reviewing = false);
+    all_closed
+}
+
+/// Brings `window` to the front, with `running`'s tab and pane, wherever
+/// it was: hidden with Mightty, minimized, or the quick terminal slid
+/// away. True if it's the quick terminal.
+///
+/// # Safety
+/// As `review_windows`.
+unsafe fn show_for_quitting(window: Id, running: Option<PaneId>) -> bool {
+    let quick = with_app(|app| app.quick == Some(window)) == Some(true);
+    // SAFETY: main thread; documented signatures.
+    unsafe {
+        let ns_app: Id = msg!(class(c"NSApplication"), c"sharedApplication");
+        call!(ns_app, c"unhide:", NIL);
+        let minimized: Bool = msg!(window, c"isMiniaturized");
+        if minimized != NO {
+            call!(window, c"deminiaturize:", NIL);
+        }
+        let visible: Bool = msg!(window, c"isVisible");
+        if quick && visible == NO {
+            // Slid in as usual, not left where it hid.
+            with_app(App::toggle_quick_terminal);
+        }
+    }
+    let shown = running.and_then(|id| with_app(|app| app.focus_pane(id))) == Some(true);
+    if !shown {
+        // SAFETY: main thread; documented signature.
+        unsafe { call!(window, c"makeKeyAndOrderFront:", NIL) };
+    }
+    quick
+}
+
+/// `review_windows`' work.
+///
+/// # Safety
+/// As `review_windows`.
+unsafe fn review_each(windows: Vec<(Id, String, Option<PaneId>)>) -> bool {
+    let mut all_closed = true;
+    for (window, detail, running) in windows {
+        // Closed already, along with another.
+        if with_app(|app| app.open.contains(&window)) != Some(true) {
+            continue;
+        }
+        // SAFETY: as this function's.
+        let quick = unsafe { show_for_quitting(window, running) };
+        // SAFETY: main thread; documented signatures.
+        unsafe {
+            let alert: Id = msg!(new_object(c"NSAlert"), c"autorelease");
+            let title = if quick {
+                "Close the quick terminal?"
+            } else {
+                "Close this window?"
+            };
+            call!(alert, c"setMessageText:", nsstring(title));
+            if !detail.is_empty() {
+                call!(alert, c"setInformativeText:", nsstring(&detail));
+            }
+            let close: Id = msg!(alert, c"addButtonWithTitle:", nsstring("Close"));
+            call!(close, c"setHasDestructiveAction:", YES);
+            let _: Id = msg!(alert, c"addButtonWithTitle:", nsstring("Keep Open"));
+            let stop: Id = msg!(alert, c"addButtonWithTitle:", nsstring("Cancel Quit"));
+            call!(stop, c"setKeyEquivalent:", nsstring("\u{1b}"));
+            let response: isize = msg!(alert, c"runModal");
+            match response {
+                ALERT_FIRST_BUTTON => call!(window, c"close"),
+                ALERT_SECOND_BUTTON => all_closed = false,
+                _ => return false,
+            }
+        }
+    }
+    all_closed
 }
 
 /// Asks on a sheet over `window` before closing what `asking` says.
@@ -6957,7 +7097,7 @@ unsafe fn register_delegate_class() -> Id {
         // Another app or window took the keys: it keeps them.
         let window = window_of(notification);
         with_app(|app| {
-            if app.quick == Some(window) && app.config.quick_autohide {
+            if app.quick == Some(window) && app.config.quick_autohide && !app.reviewing {
                 app.hide_quick(false);
             }
             // A binding begun there isn't carried on elsewhere.
@@ -7018,7 +7158,8 @@ unsafe fn register_delegate_class() -> Id {
             None => YES,
         }
     }
-    /// ⌘Q.
+    /// ⌘Q. With programs running in more than one window, the user can
+    /// go through them, closing or keeping each.
     extern "C" fn should_terminate(_: Id, _: Sel, _: Id) -> usize {
         const TERMINATE_CANCEL: usize = 0;
         const TERMINATE_NOW: usize = 1;
@@ -7029,17 +7170,33 @@ unsafe fn register_delegate_class() -> Id {
         let Some(running) = question.flatten() else {
             return TERMINATE_NOW;
         };
+        let windows = with_app(|app| app.windows_to_ask_about()).unwrap_or_default();
+        // One window to ask about: shown, so the user sees what's running.
+        if let [(window, _, running)] = windows[..] {
+            with_app(|app| app.reviewing = true);
+            // SAFETY: main thread, outside `with_app`.
+            unsafe { show_for_quitting(window, running) };
+        }
         // SAFETY: main thread; documented signatures.
-        unsafe {
+        let quit = unsafe {
             let alert = close_alert("Quit Mightty?", &running.replace("Closing", "Quitting"));
-            let response: isize = msg!(alert, c"runModal");
-            if response == ALERT_FIRST_BUTTON {
-                TERMINATE_NOW
-            } else {
-                // Not restarting into an update either: it waits for the next quit.
-                RELAUNCH.set(false);
-                TERMINATE_CANCEL
+            if windows.len() > 1 {
+                let _: Id = msg!(alert, c"addButtonWithTitle:", nsstring("Review Windows…"));
             }
+            let response: isize = msg!(alert, c"runModal");
+            with_app(|app| app.reviewing = false);
+            match response {
+                ALERT_FIRST_BUTTON => true,
+                ALERT_THIRD_BUTTON => review_windows(windows),
+                _ => false,
+            }
+        };
+        if quit {
+            TERMINATE_NOW
+        } else {
+            // Not restarting into an update either: it waits for the next quit.
+            RELAUNCH.set(false);
+            TERMINATE_CANCEL
         }
     }
     /// ⌘[ / ⌘]: the menu item's tag is the step.
