@@ -88,7 +88,7 @@ fn history_is_trimmed_when_quiet() {
     let pane = mux.pane(id).unwrap();
     let held = || -> usize {
         let term = pane.term.lock().unwrap();
-        term.scrollback().iter().map(|r| r.cells.capacity()).sum()
+        term.scrollback().heap_bytes()
     };
     let before = held();
     // A few ticks of the monitor.

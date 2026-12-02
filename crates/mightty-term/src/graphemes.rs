@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::cell::{Cell, Flags, Row};
+use crate::cell::{Cell, Flags};
 
 /// Cells holding a grapheme cluster (a character plus combining marks,
 /// emoji modifiers, joined emoji, a flag's second letter) store an id in
@@ -79,16 +79,15 @@ impl Graphemes {
         true
     }
 
-    /// Frees the ids no cell in `rows` uses.
-    pub(crate) fn collect<'a>(&mut self, rows: impl Iterator<Item = &'a Row>) {
+    /// Frees the ids no cell uses.
+    /// `scan` calls the function it's given with every cell.
+    pub(crate) fn collect(&mut self, scan: impl FnOnce(&mut dyn FnMut(Cell))) {
         let mut live = vec![false; self.texts.len()];
-        for row in rows {
-            for cell in &row.cells {
-                if cell.flags().contains(Flags::GRAPHEME) {
-                    live[(cell.c as u32 - FIRST) as usize] = true;
-                }
+        scan(&mut |cell| {
+            if cell.flags().contains(Flags::GRAPHEME) {
+                live[(cell.c as u32 - FIRST) as usize] = true;
             }
-        }
+        });
         self.free.clear();
         let freed = live.iter().filter(|&&live| !live).count();
         self.backoff = MIN_COLLECT_GAP.saturating_sub(freed);

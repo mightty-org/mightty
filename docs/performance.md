@@ -132,6 +132,13 @@ What made the difference, measured along the way:
   are interned through a small cache of recent ones (a fresh colour per
   cell, as in truecolor art, never touches a big index) and unused styles
   are dropped when the table doubles.
+- **History is packed when output pauses**: rows scroll off at full width
+  and are reused as they are while output streams; within half a second of
+  it stopping, the new ones are packed to a style and a UTF-8 run per
+  stretch of cells sharing a style, with trailing blanks left out. 10,000
+  lines of `ls -l` at 200 columns drop from 16.5 MB to 1.3 MB; packing them
+  takes about 5 ms, and a screenful is unpacked in microseconds as it's
+  drawn.
 - **No branches on character width or UTF-8 length**: CJK and emoji text
   mixes them unpredictably, and a mispredict per character cost more than
   the work. Character starts are found 64 bytes at a time, sequences are

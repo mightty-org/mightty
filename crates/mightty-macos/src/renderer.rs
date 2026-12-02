@@ -14,8 +14,8 @@ use std::rc::Rc;
 
 use mightty_render::{Rgb, Theme, boxdraw};
 use mightty_term::{
-    Color, Colors, Flags, ImageData, PLACEHOLDER, PlaceholderRun, Placement, Progress, Row,
-    StyledCell, Term, Underline, char_width,
+    Color, Colors, Flags, ImageData, PLACEHOLDER, PlaceholderRun, Placement, Progress, StyledCell,
+    Term, Underline, char_width,
 };
 
 use crate::config::{Adjust, Colorspace, Config, CursorStyle, FontBackend, Fonts, Look};
@@ -261,10 +261,9 @@ impl Snapshot {
         self.clusters.clear();
         for r in 0..rows {
             let index = history.len() - offset + r;
-            let row: &Row = if index < history.len() {
-                &history[index]
-            } else {
-                &lines[index - history.len()]
+            let row = match history.get(index) {
+                Some(row) => row,
+                None => std::borrow::Cow::Borrowed(&lines[index - history.len()]),
             };
             let n = row.cells.len().min(cols);
             let start = self.cells.len();

@@ -409,7 +409,7 @@ impl Pane {
         cv.notify_all();
     }
 
-    /// Has the terminal give back memory its history doesn't use, once
+    /// Has the terminal pack the rows that came into its history, once
     /// nothing has been written for a tick of the monitor: while output
     /// streams, rows are reused as they are (see `Term::trim_history`).
     fn trim_when_quiet(&self) {

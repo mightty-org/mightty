@@ -8,6 +8,7 @@ mod cell;
 mod colors;
 mod graphemes;
 mod graphics;
+mod history;
 mod html;
 mod inline;
 mod links;
@@ -18,6 +19,7 @@ mod styles;
 mod width;
 mod window;
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::{mem, slice};
 
@@ -30,6 +32,7 @@ use links::Links;
 pub use cell::{Cell, Color, Flags, Row, Style, StyleId, StyledCell, Underline};
 pub use colors::{Colors, Rgb, default_palette};
 pub use graphics::{ImageData, PLACEHOLDER, PlaceholderRun, Placement};
+pub use history::History;
 pub use inline::{DecodeLimits, ImageDecoder, set_image_decoder};
 pub use notify::{
     NotificationRequest, Occasion, Rich, Urgency, activated_reply, alive_reply, closed_reply,
@@ -43,9 +46,6 @@ use width::{emoji_style, width_class};
 pub use window::{PointerShape, Progress};
 
 pub const DEFAULT_SCROLLBACK: usize = 10_000;
-/// Unused cells a history row may keep: giving back fewer isn't worth
-/// moving the row.
-const TRIM_SLACK: usize = 8;
 const MAX_MARKS: usize = 10_000;
 /// Longer command lines (OSC 633;E) are cut, so the kept ones stay small.
 const MAX_COMMAND_LEN: usize = 4096;
@@ -313,7 +313,7 @@ pub struct Term {
     /// Kitty keyboard protocol flags, a stack per screen (primary,
     /// alternate); the last entry is in force and the first is never popped.
     key_flags: [Vec<u8>; 2],
-    scrollback: VecDeque<Row>,
+    scrollback: History,
     scrollback_limit: usize,
     lines_scrolled: u64,
     /// History before this absolute line holds no more than it uses (see
@@ -431,9 +431,7 @@ impl Term {
             self.modes.grapheme_cluster = options.wide_emoji;
         }
         self.scrollback_limit = options.scrollback_lines;
-        while self.scrollback.len() > self.scrollback_limit {
-            self.scrollback.pop_front();
-        }
+        self.scrollback.truncate_front(self.scrollback_limit);
     }
 
     pub fn with_scrollback(cols: usize, rows: usize, scrollback_limit: usize) -> Self {
@@ -446,7 +444,7 @@ impl Term {
             alternate: VecDeque::from(vec![Row::new(cols, Cell::default()); rows]),
             alt_active: false,
             key_flags: [vec![0], vec![0]],
-            scrollback: VecDeque::new(),
+            scrollback: History::default(),
             scrollback_limit,
             lines_scrolled: 0,
             trimmed_to: 0,
@@ -912,9 +910,10 @@ impl Term {
         self.graphemes.get(cell)
     }
 
-    fn rows_to_text<'a>(&self, rows: impl Iterator<Item = &'a Row>) -> String {
+    fn rows_to_text(&self, rows: impl Iterator<Item = impl std::borrow::Borrow<Row>>) -> String {
         let mut out = String::new();
         for row in rows {
+            let row = row.borrow();
             let start = out.len();
             let skip = |c: &&Cell| {
                 c.flags().contains(Flags::WIDE_SPACER) || c.flags().contains(Flags::WRAP_SPACER)
@@ -971,7 +970,7 @@ impl Term {
         }
     }
 
-    pub fn scrollback(&self) -> &VecDeque<Row> {
+    pub fn scrollback(&self) -> &History {
         &self.scrollback
     }
 
@@ -1003,25 +1002,17 @@ impl Term {
         self.graphics[0].forget_above(first);
     }
 
-    /// Gives back the room history's rows hold and don't use. A row is
-    /// allocated for the full width, and keeps that as it scrolls off, to
-    /// be reused once history is full: under a stream of output nothing is
-    /// allocated per line. Call this when output has paused; rows already
-    /// trimmed aren't looked at again.
+    /// Packs the rows that came into history since the last call, which
+    /// then take about a byte a character (see [`History`]). Rows scroll
+    /// off at full width and, once history is full, the oldest is reused
+    /// for the next screen row, so a stream allocates nothing per line
+    /// (but for the first pass over packed rows, which have no room to
+    /// give back); call this when output has paused.
     pub fn trim_history(&mut self) {
         let first = self.first_line();
-        // Within what's there: a taller screen takes rows back from history.
+        // Within what's there: clearing history leaves `trimmed_to` past it.
         let from = ((self.trimmed_to.max(first) - first) as usize).min(self.scrollback.len());
-        for row in self.scrollback.range_mut(from..) {
-            // Not for the few cells a nearly full row would give back.
-            if row.cells.capacity() - row.cells.len() > TRIM_SLACK {
-                // A copy, not `shrink_to_fit`: shrunk in place, each row
-                // leaves a hole after it too small for the allocator to
-                // give back, and the process is no smaller. Copies pack
-                // together, and the rows they leave free whole pages.
-                row.cells = row.cells.as_slice().into();
-            }
-        }
+        self.scrollback.pack(from);
         self.trimmed_to = self.lines_scrolled;
     }
 
@@ -1032,9 +1023,10 @@ impl Term {
 
     /// The row at absolute line `line`, from scrollback or the active screen.
     /// Scrollback is not reachable while the alternate screen is active.
-    pub fn line(&self, line: u64) -> Option<&Row> {
+    pub fn line(&self, line: u64) -> Option<Cow<'_, Row>> {
         if line >= self.lines_scrolled {
-            return self.lines().get((line - self.lines_scrolled) as usize);
+            let row = self.lines().get((line - self.lines_scrolled) as usize);
+            return row.map(Cow::Borrowed);
         }
         if self.alt_active || line < self.first_line() {
             return None;
@@ -1372,15 +1364,13 @@ impl Term {
     pub fn prompt_text(&self) -> Option<PromptText> {
         let p = self.prompt_line()?;
         let end = (p.last, p.text_end().unwrap_or(0));
-        let chars = (p.first..=p.last)
-            .flat_map(|line| {
-                let cells = p.cells(line);
-                let cols = if line == end.0 { end.1 } else { cells.len() };
-                cells[..cols.min(cells.len())].iter()
-            })
-            .filter(|c| !spacer(c))
-            .map(|c| c.c)
-            .collect::<Vec<_>>();
+        let mut chars = Vec::new();
+        for line in p.first..=p.last {
+            let cells = p.cells(line);
+            let cols = if line == end.0 { end.1 } else { cells.len() };
+            let cells = cells[..cols.min(cells.len())].iter();
+            chars.extend(cells.filter(|c| !spacer(c)).map(|c| c.c));
+        }
         let begins = if p.begins.0 == p.first {
             p.index(p.begins)
         } else {
@@ -1411,7 +1401,8 @@ impl Term {
 
     /// Scrollback followed by the primary screen.
     pub fn history_text(&self) -> String {
-        self.rows_to_text(self.scrollback.iter().chain(self.primary.iter()))
+        let screen = self.primary.iter().map(Cow::Borrowed);
+        self.rows_to_text(self.scrollback.iter().chain(screen))
     }
 
     /// Resizes without reflow (TODO: rewrap soft-wrapped lines), and tells
@@ -1460,9 +1451,7 @@ impl Term {
                 lines.resize(rows, Row::new(cols, Cell::default()));
             }
         }
-        while self.scrollback.len() > self.scrollback_limit {
-            self.scrollback.pop_front();
-        }
+        self.scrollback.truncate_front(self.scrollback_limit);
         self.cols = cols;
         self.rows = rows;
         self.tabs = default_tabs(cols);
@@ -1531,22 +1520,20 @@ impl Term {
             scrollback,
             ..
         } = self;
-        let live = styles.live(
-            primary
-                .iter()
-                .chain(alternate.iter())
-                .chain(scrollback.iter()),
-        );
+        let live = styles.live(|mark| {
+            for row in primary.iter().chain(alternate.iter()) {
+                row.cells.iter().for_each(|&c| mark(c));
+            }
+            scrollback.for_each_cell(mark);
+        });
         let next = (live.len() * 2).max(MIN_STYLE_GC);
         // Room past `next` for the few styles interned before the check runs.
         styles.compact(
             &live,
-            primary
-                .iter_mut()
-                .chain(alternate.iter_mut())
-                .chain(scrollback.iter_mut()),
+            primary.iter_mut().chain(alternate.iter_mut()),
             next + 64,
         );
+        scrollback.restyle(|id| live.renumber(id));
         self.gc_at = next;
     }
 
@@ -1724,12 +1711,12 @@ impl Term {
                 scrollback,
                 ..
             } = self;
-            graphemes.collect(
-                primary
-                    .iter()
-                    .chain(alternate.iter())
-                    .chain(scrollback.iter()),
-            );
+            graphemes.collect(|mark| {
+                for row in primary.iter().chain(alternate.iter()) {
+                    row.cells.iter().for_each(|&c| mark(c));
+                }
+                scrollback.for_each_cell(mark);
+            });
         }
         // Out of ids even so: the character is dropped.
         let Some(id) = self.graphemes.intern(&text) else {
@@ -2083,7 +2070,7 @@ impl Term {
                 leaving
             };
             clear_rows(slice::from_mut(&mut fresh), blank, cols);
-            // A row trimmed in history is a screen row again.
+            // A row from before the window widened is too narrow.
             if fresh.cells.capacity() <= cols {
                 fresh.cells.reserve_exact(cols + 1 - fresh.cells.len());
             }
@@ -2094,9 +2081,7 @@ impl Term {
             }
         }
         if to_history {
-            while self.scrollback.len() > self.scrollback_limit {
-                self.scrollback.pop_front();
-            }
+            self.scrollback.truncate_front(self.scrollback_limit);
             self.lines_scrolled += n as u64;
             if !full_screen {
                 // The rows under the region stay put on screen, so their
@@ -3183,8 +3168,12 @@ struct PromptLine<'a> {
 }
 
 impl PromptLine<'_> {
-    fn cells(&self, line: u64) -> &[Cell] {
-        self.term.line(line).map_or(&[], |r| &r.cells[..])
+    fn cells(&self, line: u64) -> Cow<'_, [Cell]> {
+        match self.term.line(line) {
+            Some(Cow::Borrowed(row)) => Cow::Borrowed(&row.cells),
+            Some(Cow::Owned(row)) => Cow::Owned(row.cells),
+            None => Cow::Borrowed(&[]),
+        }
     }
 
     /// The column after the text on the last row. Spaces typed before the

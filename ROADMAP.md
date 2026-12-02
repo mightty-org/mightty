@@ -23,7 +23,6 @@ Larger features, or ones fewer people need.
 **Terminal**
 
 - Unicode 18 character widths.
-- Compress idle scrollback in memory.
 
 ## Not planned yet
 

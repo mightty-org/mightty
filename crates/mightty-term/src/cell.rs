@@ -202,6 +202,15 @@ impl Cell {
         Flags(((self.packed >> LAYOUT_SHIFT) as u16) << 8)
     }
 
+    /// The style id and layout bits as one number, for packed history.
+    pub(crate) const fn packed(self) -> u32 {
+        self.packed
+    }
+
+    pub(crate) const fn from_packed(packed: u32, c: char) -> Self {
+        Cell { c, packed }
+    }
+
     pub(crate) fn set_style(&mut self, style: StyleId) {
         self.packed = self.packed & !STYLE_MASK | style.0;
     }
