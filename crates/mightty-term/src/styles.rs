@@ -1,4 +1,4 @@
-use crate::cell::{Row, Style, StyleId};
+use crate::cell::{Cell, Row, Style, StyleId};
 
 /// Slots in the recently-used style cache (a power of two).
 const RECENT: usize = 4096;
@@ -77,15 +77,13 @@ impl Styles {
     }
 
     /// Marks the styles `rows` use; the default style is always kept.
-    pub(crate) fn live<'a>(&self, rows: impl Iterator<Item = &'a Row>) -> Live {
+    pub(crate) fn live(&self, scan: impl FnOnce(&mut dyn FnMut(Cell))) -> Live {
         let mut bits = vec![0u64; self.list.len().div_ceil(64)];
         bits[0] = 1;
-        for row in rows {
-            for cell in &row.cells {
-                let id = cell.style().0 as usize;
-                bits[id / 64] |= 1 << (id % 64);
-            }
-        }
+        scan(&mut |cell| {
+            let id = cell.style().0 as usize;
+            bits[id / 64] |= 1 << (id % 64);
+        });
         let mut ranks = Vec::with_capacity(bits.len());
         let mut n = 0;
         for word in &bits {
@@ -119,10 +117,7 @@ impl Styles {
         self.list.truncate(kept);
         for row in rows {
             for cell in &mut row.cells {
-                let id = cell.style().0 as usize;
-                if id != 0 {
-                    cell.set_style(StyleId(live.rank(id)));
-                }
+                cell.set_style(live.renumber(cell.style()));
             }
         }
         self.recent.fill((EMPTY, 0));
@@ -151,6 +146,14 @@ impl Live {
 
     fn contains(&self, id: usize) -> bool {
         self.bits[id / 64] & (1 << (id % 64)) != 0
+    }
+
+    /// `id`'s number once the table is compacted.
+    pub(crate) fn renumber(&self, id: StyleId) -> StyleId {
+        match id.0 {
+            0 => id,
+            id => StyleId(self.rank(id as usize)),
+        }
     }
 
     fn rank(&self, id: usize) -> u32 {

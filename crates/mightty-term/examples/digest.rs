@@ -59,7 +59,8 @@ impl Hash {
             term.lines_scrolled(),
         );
         // History too on the alternate screen, where `Term::line` hides it.
-        for row in term.scrollback().iter().chain(term.lines()) {
+        let screen = term.lines().iter().map(std::borrow::Cow::Borrowed);
+        for row in term.scrollback().iter().chain(screen) {
             // Cells never written read as blank: a short row is a padded one.
             let used = row
                 .cells

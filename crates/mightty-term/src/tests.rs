@@ -182,24 +182,31 @@ fn rows_under_a_top_region_keep_their_marks() {
     assert_eq!(t.screen_text(), "a\nb\nc\n\n$");
 }
 
-/// History gives back the room its rows don't use, and takes output again
-/// after as if nothing had happened.
+/// History packs its rows once output pauses, reads back the same, and
+/// takes output again after as if nothing had happened.
 #[test]
-fn history_is_trimmed() {
+fn history_is_packed() {
     let mut t = Term::new(100, 4);
-    let held = |t: &Term| -> usize { t.scrollback().iter().map(|r| r.cells.capacity()).sum() };
-    let lines: String = (0..50).map(|i| format!("line {i} 中文\r\n")).collect();
+    let lines: String = (0..50)
+        .map(|i| format!("\x1b[3{}mline {i} 中文\x1b[m\r\n", i % 8))
+        .collect();
     t.feed(lines.as_bytes());
-    let (before, text) = (held(&t), t.history_text());
-    t.trim_history();
-    assert!(held(&t) * 4 < before, "{} of {before}", held(&t));
-    assert!(
-        t.scrollback()
-            .iter()
-            .all(|r| r.cells.capacity() <= r.cells.len() + 8)
+    let before = t.scrollback().heap_bytes();
+    let (text, rows): (String, Vec<Row>) = (
+        t.history_text(),
+        t.scrollback().iter().map(|r| r.into_owned()).collect(),
     );
+    t.trim_history();
+    assert_eq!(t.scrollback().packed(), t.scrollback().len());
+    let after = t.scrollback().heap_bytes();
+    assert!(after * 8 < before, "{after} of {before}");
     assert_eq!(t.history_text(), text);
-    // Rows trimmed are full-width rows again when they come round.
+    let back: Vec<Row> = t.scrollback().iter().map(|r| r.into_owned()).collect();
+    assert_eq!(back, rows);
+    // Only rows that came since are packed the next time.
+    t.feed(b"more\r\n");
+    assert_eq!(t.scrollback().packed(), t.scrollback().len() - 1);
+    // Packed rows dropped as history fills make way for full-width rows.
     let mut small = Term::with_scrollback(100, 4, 10);
     small.feed(lines.as_bytes());
     small.trim_history();
@@ -211,6 +218,38 @@ fn history_is_trimmed() {
     plain.feed("x".repeat(250).as_bytes());
     assert_eq!(small.history_text(), plain.history_text());
     assert!(small.lines().iter().all(|r| r.cells.capacity() <= 101));
+}
+
+/// Styles and clusters in packed rows count as in use, and are renumbered
+/// with the rest when the tables are collected.
+#[test]
+fn packed_history_keeps_styles_and_clusters() {
+    let mut t = Term::with_scrollback(10, 2, 3);
+    let rgb = |i: u32| ((i >> 16) as u8, (i >> 8) as u8, i as u8);
+    for i in 0..20_000u32 {
+        let (r, g, b) = rgb(i);
+        t.feed(format!("\x1b[38;2;{r};{g};{b}mx\r\n").as_bytes());
+        if i % 7 == 0 {
+            t.trim_history();
+        }
+    }
+    assert!(t.styles().len() <= 2 * MIN_STYLE_GC, "{}", t.styles().len());
+    assert!(t.scrollback().packed() > 0);
+    for (k, row) in t.scrollback().iter().enumerate() {
+        let (r, g, b) = rgb(19_996 + k as u32);
+        assert_eq!(t.resolve(row.cells[0]).fg, Color::Rgb(r, g, b));
+    }
+    // A cluster packed into history outlives collections of new ones.
+    let mut t = Term::with_scrollback(20, 2, 100);
+    t.feed("👩\u{200d}💻 kept\r\n\r\n\r\n".as_bytes());
+    t.trim_history();
+    // More clusters than there are ids, each written over the last.
+    for i in 0..70_000u32 {
+        let c = char::from_u32(0x2_0000 + i).unwrap();
+        t.feed(format!("x\u{200d}{c}\r").as_bytes());
+    }
+    let first = t.scrollback().get(0).unwrap();
+    assert_eq!(t.cell_text(first.cells[0]), Some("👩\u{200d}💻"));
 }
 
 #[test]
@@ -563,7 +602,7 @@ fn bulk_text_matches_char_by_char() {
         let rows = |t: &Term| -> Vec<(Vec<StyledCell>, bool)> {
             t.scrollback()
                 .iter()
-                .chain(t.lines())
+                .chain(t.lines().iter().map(std::borrow::Cow::Borrowed))
                 .map(|row| {
                     (
                         (0..7).map(|c| t.resolve(*row.cell(c))).collect(),
@@ -596,7 +635,7 @@ fn style_table_is_collected() {
     assert_eq!(fg(&t.lines()[0]), Color::Rgb(r, g, b));
     for (k, row) in t.scrollback().iter().enumerate() {
         let (r, g, b) = rgb(19_996 + k as u32);
-        assert_eq!(fg(row), Color::Rgb(r, g, b));
+        assert_eq!(fg(&row), Color::Rgb(r, g, b));
     }
 }
 
@@ -622,7 +661,7 @@ fn style_table_stays_near_live_styles() {
         "{}",
         t.styles().capacity()
     );
-    let last = t.resolve(t.scrollback()[4999].cells[0]).fg;
+    let last = t.resolve(t.scrollback().get(4999).unwrap().cells[0]).fg;
     assert_eq!(last, Color::Rgb(0, 234, 94)); // line 59998
 }
 
@@ -630,7 +669,10 @@ fn style_table_stays_near_live_styles() {
 fn reset_keeps_scrollback_styles() {
     let mut t = Term::with_scrollback(10, 1, 10);
     t.feed(b"\x1b[31ma\r\n\x1bc");
-    assert_eq!(t.resolve(t.scrollback()[0].cells[0]).fg, Color::Indexed(1));
+    assert_eq!(
+        t.resolve(t.scrollback().get(0).unwrap().cells[0]).fg,
+        Color::Indexed(1)
+    );
 }
 
 #[test]
