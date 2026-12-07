@@ -1183,6 +1183,12 @@ mod tests {
         total: 0.02,
     };
 
+    /// Glyphs allowed to differ by more than the font's limit, and by how
+    /// much. Menlo Italic's `=`: from macOS 27, CoreText shades the row
+    /// between its bars lighter, a fraction of a pixel's worth, which is
+    /// up to 17.5% of so thin a glyph's ink.
+    const LOOSER: &[(&str, char, Style, f64)] = &[("Menlo", '=', Style(Style::ITALIC), 0.2)];
+
     /// Our rasterizer against CoreText on font `name` at `size`: the same
     /// cell, and glyphs within `limits` of each other. Skipped where the
     /// font isn't installed.
@@ -1235,7 +1241,16 @@ mod tests {
                 );
                 let relative = diff as f64 / total.max(1) as f64;
                 (sum, count) = (sum + relative, count + 1);
-                if relative > worst.0 {
+                let looser = LOOSER
+                    .iter()
+                    .find(|&&(n, g, s, _)| n == name && g == c && s == style);
+                if let Some(&(.., limit)) = looser {
+                    assert!(
+                        relative < limit,
+                        "{name} {size}: {c:?} {style:?} differs by {:.1}% of its ink",
+                        relative * 100.0
+                    );
+                } else if relative > worst.0 {
                     worst = (relative, c, style);
                 }
             }

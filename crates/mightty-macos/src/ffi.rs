@@ -131,9 +131,6 @@ unsafe extern "C" {
     static _NSConcreteGlobalBlock: [*const c_void; 32];
 }
 
-/// `sandbox_init`'s flag for a profile given by name.
-pub const SANDBOX_NAMED: u64 = 1;
-
 // Sandbox and file descriptors, in libSystem.
 unsafe extern "C" {
     pub fn sandbox_init(profile: *const c_char, flags: u64, error: *mut *mut c_char) -> i32;

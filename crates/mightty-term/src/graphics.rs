@@ -889,9 +889,16 @@ fn read_shm(c: &Command, name: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let name = CString::new(name).ok()?;
-    // On Linux, objects are files in /dev/shm, where a pipe could be planted.
+    // On Linux, objects are files in /dev/shm, where a symlink or a pipe
+    // could be planted. On macOS they can be neither, and since macOS 27
+    // asking with these flags fails.
+    let flags = if cfg!(target_os = "linux") {
+        O_NOFOLLOW | O_NONBLOCK
+    } else {
+        0
+    };
     // SAFETY: `name` is NUL-terminated; without O_CREAT, no mode is taken.
-    let fd = unsafe { shm_open(name.as_ptr(), O_NOFOLLOW | O_NONBLOCK) };
+    let fd = unsafe { shm_open(name.as_ptr(), flags) };
     if fd < 0 {
         return None;
     }
