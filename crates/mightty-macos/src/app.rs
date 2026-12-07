@@ -121,6 +121,27 @@ enum Reopen {
     },
 }
 
+/// Where a pane dragged with ⌘⌥ (or moved by a key) goes.
+#[derive(Clone, Copy)]
+enum PaneDrop {
+    /// Beside the pane `view` on that side, or, for `None`, in its place
+    /// (its tab's panes only), the two swapping.
+    Pane(Id, Option<Direction>),
+    /// A tab of its own in `window`, at `at` along its tab bar.
+    Tab(Id, usize),
+    /// A window of its own, its title bar at this point on the screen.
+    Window(CGPoint),
+}
+
+/// A pane taken out of its tab to go elsewhere (see `App::take_pane`),
+/// its program running on, with what its view kept that should go too.
+struct TakenPane {
+    pane: Arc<Pane>,
+    hold: bool,
+    title: Option<String>,
+    start_dir: Option<PathBuf>,
+}
+
 /// What a tab bar shows: titles, the selected tab, and whether it's shown at all.
 /// What a tab bar shows: the tabs' titles and colours, which is selected,
 /// and whether it's shown at all.
@@ -1348,6 +1369,275 @@ impl App {
         }
     }
 
+    /// Moves the pane `view` to `to`, its program running on. Returns its
+    /// old window if that emptied it, for the caller to close outside
+    /// `with_app`.
+    fn move_pane(&mut self, view: Id, to: PaneDrop) -> Option<Id> {
+        let tab = self.tab_index(view)?;
+        let window = self.windows[tab].window;
+        let alone = matches!(self.windows[tab].tree, Node::Leaf(_));
+        let index = self.tabs_of(window).iter().position(|&t| t == tab)?;
+        match to {
+            PaneDrop::Pane(target, _) if target == view => return None,
+            // Within its tab, the view stays: only the layout changes.
+            PaneDrop::Pane(target, side) if self.tab_index(target) == Some(tab) => {
+                let w = &mut self.windows[tab];
+                match side {
+                    None => w.tree.swap(view, target),
+                    Some(side) => {
+                        w.tree.remove(view);
+                        w.tree.insert(target, view, side);
+                    }
+                }
+                w.zoomed = false;
+                self.layout(window, false);
+                self.focus(view);
+                return None;
+            }
+            // A tab's only pane goes as the tab does.
+            PaneDrop::Tab(into, at) if alone && into == window => {
+                // `at` counts this tab, as the bar's gap does.
+                let at = if at > index { at - 1 } else { at };
+                self.move_tab(window, index, at);
+                return None;
+            }
+            PaneDrop::Tab(into, at) if alone => return self.transfer_tab(window, index, into, at),
+            PaneDrop::Window(point) if alone => {
+                // The window's only tab: it's a window of its own already.
+                self.detach_tab(window, index, point);
+                return None;
+            }
+            _ => {}
+        }
+        // Where it was going may have closed since it was shown.
+        let there = match to {
+            PaneDrop::Pane(target, _) => self.surfaces.iter().any(|s| s.view == target),
+            PaneDrop::Tab(into, _) => self.shown(into).is_some(),
+            PaneDrop::Window(_) => true,
+        };
+        if !there {
+            return None;
+        }
+        let (taken, emptied) = self.take_pane(view)?;
+        let id = taken.pane.id;
+        let into = match to {
+            PaneDrop::Pane(target, side) => {
+                let into = self.surfaces.iter().find(|s| s.view == target)?.window;
+                let side = side.unwrap_or(Direction::Right);
+                self.insert_pane(target, taken.pane.clone(), side, taken.hold, true);
+                into
+            }
+            PaneDrop::Tab(into, at) => {
+                self.add_tab(into, taken.pane.clone(), taken.hold, false);
+                let last = self.tabs_of(into).len() - 1;
+                self.move_tab(into, last, at.min(last));
+                self.select_tab(into, at.min(last));
+                into
+            }
+            PaneDrop::Window(point) => {
+                let new = self.open_window_with(taken.pane.clone(), taken.hold, NIL, true, false);
+                // Its title bar where the pane was let go.
+                // SAFETY: main thread; documented signatures.
+                unsafe {
+                    let mut frame = send_rect(new, c"frame");
+                    frame.origin = CGPoint {
+                        x: point.x - 60.0,
+                        y: point.y - frame.size.height + 14.0,
+                    };
+                    call!(new, c"setFrame:display:", frame, YES);
+                }
+                new
+            }
+        };
+        if let Some(s) = self.surfaces.iter_mut().find(|s| s.pane.id == id) {
+            s.title_override = taken.title;
+            s.start_dir = taken.start_dir;
+            s.title.clear();
+        }
+        // SAFETY: main thread; a live NSWindow.
+        unsafe { call!(into, c"makeKeyAndOrderFront:", NIL) };
+        self.update_tab_bar(into);
+        self.sync_key_focus();
+        emptied
+    }
+
+    /// Takes the pane `view` out of its tab, its program running on: the
+    /// tab closes with its last pane, and the window with its last tab,
+    /// returned then for the caller to close outside `with_app`.
+    fn take_pane(&mut self, view: Id) -> Option<(TakenPane, Option<Id>)> {
+        let tab = self.tab_index(view)?;
+        let i = self.surfaces.iter().position(|s| s.view == view)?;
+        let window = self.windows[tab].window;
+        let surface = self.surfaces.remove(i);
+        // SAFETY: main thread; the window's content view holds the container.
+        unsafe { call!(surface.container, c"removeFromSuperview") };
+        let mut emptied = None;
+        if matches!(self.windows[tab].tree, Node::Leaf(_)) {
+            let at = self
+                .tabs_of(window)
+                .iter()
+                .position(|&t| t == tab)
+                .unwrap_or(0);
+            let was_shown = self.windows[tab].shown;
+            self.windows.remove(tab);
+            let left = self.tabs_of(window).len();
+            if left == 0 {
+                emptied = Some(window);
+                self.bars.retain(|b| b.0 != window);
+            } else if was_shown {
+                self.select_tab(window, at.min(left - 1));
+            } else {
+                self.update_tab_bar(window);
+            }
+        } else {
+            let w = &mut self.windows[tab];
+            let order = w.tree.leaves();
+            w.tree.remove(view);
+            w.zoomed = false;
+            if w.active == view {
+                // The pane before it.
+                let at = order.iter().position(|&v| v == view).unwrap_or(0);
+                let next = order[if at == 0 { 1 } else { at - 1 }];
+                w.active = next;
+                if w.shown {
+                    self.focus(next);
+                }
+            }
+            self.layout(window, false);
+            self.update_tab_bar(window);
+        }
+        let taken = TakenPane {
+            pane: surface.pane.clone(),
+            hold: surface.hold,
+            title: surface.title_override.clone(),
+            start_dir: self.cwd_of(&surface),
+        };
+        Some((taken, emptied))
+    }
+
+    /// Where the pane `from`, dragged with ⌘⌥ to `point` on the screen,
+    /// would go: onto a tab bar, beside a pane of the window there, or out
+    /// on its own where there's none. Opens a gap in a tab bar it's over.
+    fn pane_drop_at(&self, from: Id, point: CGPoint) -> Option<PaneDrop> {
+        let title = self.pane_title(from);
+        if let Some((bar, at)) = tabbar::hover(Some(point), NIL, &[title]) {
+            let window = self.bars.iter().find(|b| b.1.bar == bar)?.0;
+            return Some(PaneDrop::Tab(window, at));
+        }
+        // SAFETY: main thread; documented signatures.
+        let window: Id = unsafe {
+            let number: isize = msg!(
+                class(c"NSWindow"),
+                c"windowNumberAtPoint:belowWindowWithWindowNumber:",
+                point,
+                0isize
+            );
+            msg!(
+                msg!(class(c"NSApplication"), c"sharedApplication"),
+                c"windowWithWindowNumber:",
+                number
+            )
+        };
+        if window.is_null() {
+            return Some(PaneDrop::Window(point));
+        }
+        // Another of mightty's windows (settings, an alert): nowhere.
+        let w = self.shown(window)?;
+        // SAFETY: main thread; documented signatures.
+        let local: CGPoint = unsafe {
+            let in_window: CGPoint = msg!(window, c"convertPointFromScreen:", point);
+            msg!(w.root, c"convertPoint:fromView:", in_window, NIL)
+        };
+        let bounds = self.pane_bounds(window, w.root);
+        let frames = if w.zoomed {
+            vec![(w.active, bounds)]
+        } else {
+            w.tree.frames(bounds, GAP)
+        };
+        let &(view, rect) = frames.iter().find(|f| f.1.contains(local.x, local.y))?;
+        if view == from {
+            return None;
+        }
+        // Swapping is for panes of one tab; elsewhere it goes beside.
+        let side = if w.tree.leaves().contains(&from) {
+            split::drop_side(rect, local.x, local.y)
+        } else {
+            Some(split::nearest_side(rect, local.x, local.y))
+        };
+        Some(PaneDrop::Pane(view, side))
+    }
+
+    /// What the pane `view` is called: its title, as its tab would show it
+    /// were it the tab's active pane.
+    fn pane_title(&self, view: Id) -> String {
+        let Some(s) = self.surfaces.iter().find(|s| s.view == view) else {
+            return String::new();
+        };
+        if let Some(title) = &s.title_override {
+            return title.clone();
+        }
+        let title = s
+            .pane
+            .term
+            .lock()
+            .unwrap()
+            .title()
+            .trim_start_matches(['●', ' '])
+            .to_owned();
+        if title.is_empty() {
+            s.pane.command.clone()
+        } else {
+            title
+        }
+    }
+
+    /// Fades the pane `view` while it's dragged elsewhere, or brings it back.
+    fn dim_dragged(&self, view: Id, dragged: bool) {
+        if let Some(s) = self.surfaces.iter().find(|s| s.view == view) {
+            let alpha = if dragged { 0.5f64 } else { 1.0 };
+            // SAFETY: main thread; the container is the surface's.
+            unsafe { call!(s.container, c"setAlphaValue:", alpha) };
+        }
+    }
+
+    /// The key window's active pane, swapped with its neighbour `direction`.
+    fn swap_split(&mut self, direction: Direction) {
+        let Some((window, active)) = self.key_window() else {
+            return;
+        };
+        let Some(w) = self.shown(window).filter(|w| !w.zoomed) else {
+            return;
+        };
+        let bounds = self.pane_bounds(window, w.root);
+        if let Some(next) = split::neighbor(&w.tree.frames(bounds, GAP), active, direction) {
+            self.move_pane(active, PaneDrop::Pane(next, None));
+        }
+    }
+
+    /// The key window's active pane, out into a tab (or, `window`, a
+    /// window) of its own. A tab's only pane stays. Returns a window that
+    /// emptied, for the caller to close.
+    fn split_out(&mut self, window: bool) -> Option<Id> {
+        let (key, active) = self.key_window()?;
+        let tab = self.tab_index(active)?;
+        if matches!(self.windows[tab].tree, Node::Leaf(_)) {
+            return None;
+        }
+        let to = if window {
+            // SAFETY: main thread; a live NSWindow.
+            let frame = unsafe { send_rect(key, c"frame") };
+            // Cascaded from this one, as a new window would be.
+            PaneDrop::Window(CGPoint {
+                x: frame.origin.x + 90.0,
+                y: frame.origin.y + frame.size.height - 44.0,
+            })
+        } else {
+            let at = self.tabs_of(key).iter().position(|&t| t == tab)? + 1;
+            PaneDrop::Tab(key, at)
+        };
+        self.move_pane(active, to)
+    }
+
     /// Tabs are mightty's own, in the window, rather than AppKit's: always,
     /// now, but for the quick terminal, which has none.
     fn own_tabs(&self) -> bool {
@@ -1848,6 +2138,23 @@ impl App {
         hold: bool,
         focus: bool,
     ) -> Option<Id> {
+        let side = match axis {
+            Axis::Row => Direction::Right,
+            Axis::Column => Direction::Down,
+        };
+        self.insert_pane(at, pane, side, hold, focus)
+    }
+
+    /// Splits `at`'s space with a view for `pane` on its `side`, which keys
+    /// go to with `focus`. Returns the view.
+    fn insert_pane(
+        &mut self,
+        at: Id,
+        pane: Arc<Pane>,
+        side: Direction,
+        hold: bool,
+        focus: bool,
+    ) -> Option<Id> {
         let current = self.surfaces.iter().find(|s| s.view == at)?;
         let window = current.window;
         // SAFETY: main thread; documented signatures.
@@ -1861,7 +2168,7 @@ impl App {
         let view = self.add_surface(window, frame, renderer, pane, hold, focus);
         let tab = self.tab_index(at)?;
         let w = &mut self.windows[tab];
-        w.tree.split(at, view, axis);
+        w.tree.insert(at, view, side);
         w.zoomed = false;
         if focus {
             self.focus(view);
@@ -4769,6 +5076,197 @@ extern "C" fn on_window_drag_tick(_: *mut c_void) {
     }
 }
 
+/// The key code of Escape.
+const ESCAPE_KEY: u16 = 53;
+/// How far the pointer moves, in points, before ⌘⌥-pressing a pane drags it.
+const PANE_DRAG_START: f64 = 4.0;
+
+/// A pane being dragged with ⌘⌥ to another place.
+struct PaneDrag {
+    /// The pane's view.
+    from: Id,
+    /// Where it was pressed, on the screen.
+    start: CGPoint,
+    /// The pointer moved far enough to be dragging (see `PANE_DRAG_START`).
+    moving: bool,
+    target: Option<PaneDrop>,
+    /// Escape was pressed: the rest of the drag, to the release, does nothing.
+    cancelled: bool,
+    /// Shows where over a pane it would go: ours (+1), made on first use.
+    marker: Id,
+}
+
+thread_local! {
+    static PANE_DRAG: RefCell<Option<PaneDrag>> = const { RefCell::new(None) };
+    /// A pane let go, to move once the release has been handled: its view
+    /// may go with it.
+    static PANE_DROP: Cell<Option<(Id, PaneDrop)>> = const { Cell::new(None) };
+}
+
+fn mouse_on_screen() -> CGPoint {
+    // SAFETY: documented class method.
+    unsafe { msg!(class(c"NSEvent"), c"mouseLocation") }
+}
+
+/// Opens the link under the pointer in `view`, Cmd held: only the target
+/// the hint was showing. If output changed what's under the pointer, the
+/// hint updates instead.
+fn open_hovered_link(view: Id) {
+    let link = with_surface(view, |w| {
+        let shown = w.hover.clone();
+        w.update_hover(true);
+        (w.hover == shown).then(|| shown.map(|h| h.1)).flatten()
+    });
+    if let Some(uri) = link.flatten() {
+        open::open(&uri);
+    }
+}
+
+/// The pointer moved while a pane is pressed with ⌘⌥: once far enough,
+/// the pane dims and where it would go is shown.
+fn drag_pane() {
+    let point = mouse_on_screen();
+    let Some((from, start, moving)) = PANE_DRAG.with_borrow(|d| {
+        d.as_ref()
+            .filter(|d| !d.cancelled)
+            .map(|d| (d.from, d.start, d.moving))
+    }) else {
+        return;
+    };
+    if !moving {
+        if (point.x - start.x).hypot(point.y - start.y) < PANE_DRAG_START {
+            return;
+        }
+        with_app(|app| app.dim_dragged(from, true));
+    }
+    let found = with_app(|app| {
+        let target = app.pane_drop_at(from, point);
+        // Over a pane: the part of it the pane would take.
+        let area = match target {
+            Some(PaneDrop::Pane(view, side)) => {
+                let s = app.surfaces.iter().find(|s| s.view == view)?;
+                let tab = app.tab_index(view)?;
+                // SAFETY: main thread; the container is in the root view.
+                let frame = to_rect(unsafe { send_rect(s.container, c"frame") });
+                Some((app.windows[tab].root, split::drop_area(frame, side)))
+            }
+            _ => None,
+        };
+        Some((target, area))
+    })
+    .flatten();
+    let (target, area) = found.unwrap_or((None, None));
+    PANE_DRAG.with_borrow_mut(|d| {
+        let Some(d) = d.as_mut() else { return };
+        d.moving = true;
+        d.target = target;
+        // SAFETY: main thread; the marker is ours, the root a live view.
+        unsafe { show_drop_marker(&mut d.marker, area) };
+    });
+}
+
+/// Shows `marker` over `area` of the root view, making it the first time,
+/// or hides it.
+unsafe fn show_drop_marker(marker: &mut Id, area: Option<(Id, Rect)>) {
+    unsafe {
+        let Some((root, area)) = area else {
+            if !marker.is_null() {
+                call!(*marker, c"setHidden:", YES);
+            }
+            return;
+        };
+        if marker.is_null() {
+            *marker = msg!(
+                msg!(class(c"NSView"), c"alloc"),
+                c"initWithFrame:",
+                CGRect::default()
+            );
+            call!(*marker, c"setWantsLayer:", YES);
+            let layer: Id = msg!(*marker, c"layer");
+            let accent: Id = msg!(class(c"NSColor"), c"controlAccentColor");
+            let fill: Id = msg!(accent, c"colorWithAlphaComponent:", 0.25f64);
+            let (fill, edge): (Id, Id) = (msg!(fill, c"CGColor"), msg!(accent, c"CGColor"));
+            call!(layer, c"setBackgroundColor:", fill);
+            call!(layer, c"setBorderColor:", edge);
+            call!(layer, c"setBorderWidth:", 2.0f64);
+            call!(layer, c"setCornerRadius:", 6.0f64);
+        }
+        let parent: Id = msg!(*marker, c"superview");
+        if parent != root {
+            call!(*marker, c"removeFromSuperview");
+            // Above the panes.
+            call!(
+                root,
+                c"addSubview:positioned:relativeTo:",
+                *marker,
+                1isize,
+                NIL
+            );
+        }
+        let inset = Rect {
+            x: area.x + 4.0,
+            y: area.y + 4.0,
+            width: (area.width - 8.0).max(0.0),
+            height: (area.height - 8.0).max(0.0),
+        };
+        call!(*marker, c"setFrame:", from_rect(inset));
+        call!(*marker, c"setHidden:", NO);
+    }
+}
+
+/// Takes down what a pane drag shows: the marker, a tab bar's gap, the fading.
+fn clear_pane_drag(drag: &mut PaneDrag) {
+    tabbar::hover(None, NIL, &[]);
+    if !drag.marker.is_null() {
+        // SAFETY: main thread; the marker is ours.
+        unsafe {
+            call!(drag.marker, c"removeFromSuperview");
+            call!(drag.marker, c"release");
+        }
+        drag.marker = NIL;
+    }
+    let from = drag.from;
+    with_app(|app| app.dim_dragged(from, false));
+}
+
+/// Escape during a pane drag: it stays where it was. The drag is kept,
+/// going nowhere, so the rest of it until the release isn't the program's.
+fn cancel_pane_drag() {
+    let Some(mut drag) = PANE_DRAG.take() else {
+        return;
+    };
+    clear_pane_drag(&mut drag);
+    drag.target = None;
+    drag.cancelled = true;
+    PANE_DRAG.set(Some(drag));
+}
+
+/// The button let go while a pane is pressed with ⌘⌥: it moves where it was
+/// shown going, or, if it never moved, it's a Cmd-click.
+fn drop_pane() {
+    let Some(mut drag) = PANE_DRAG.take() else {
+        return;
+    };
+    clear_pane_drag(&mut drag);
+    if !drag.moving {
+        return open_hovered_link(drag.from);
+    }
+    if let Some(target) = drag.target {
+        PANE_DROP.set(Some((drag.from, target)));
+        run_on_main_after(Duration::ZERO, on_pane_drop);
+    }
+}
+
+extern "C" fn on_pane_drop(_: *mut c_void) {
+    let Some((view, target)) = PANE_DROP.take() else {
+        return;
+    };
+    if let Some(emptied) = with_app(|app| app.move_pane(view, target)).flatten() {
+        // SAFETY: main thread; a live NSWindow, its panes elsewhere now.
+        unsafe { call!(emptied, c"close") };
+    }
+}
+
 /// `text` as one word for the shell, quoted.
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
@@ -6146,6 +6644,12 @@ unsafe fn register_view_class() -> Id {
     extern "C" fn key_down(view: Id, _: Sel, event: Id) {
         // SAFETY: `event` is an NSEvent; documented signatures.
         unsafe {
+            // Escape while dragging a pane leaves it where it was.
+            let code: u16 = msg!(event, c"keyCode");
+            if code == ESCAPE_KEY && PANE_DRAG.with_borrow(|d| d.as_ref().is_some_and(|d| d.moving))
+            {
+                return cancel_pane_drag();
+            }
             // Bound keys without Command can arrive here instead; not while composing.
             if with_surface(view, |w| w.preedit.is_empty()) == Some(true) {
                 match binding_for(event) {
@@ -6632,19 +7136,22 @@ unsafe fn register_view_class() -> Id {
         }
         // SAFETY: `event` is an NSEvent.
         let flags: usize = unsafe { msg!(event, c"modifierFlags") };
+        if flags & (CMD | ALT) == CMD | ALT {
+            // Dragging the pane elsewhere, or, if it doesn't move, a Cmd-click.
+            PANE_DRAG.set(Some(PaneDrag {
+                from: view,
+                start: mouse_on_screen(),
+                moving: false,
+                target: None,
+                cancelled: false,
+                marker: NIL,
+            }));
+            return;
+        }
         if flags & CMD != 0 {
             // Cmd-click opens the link under the pointer; it never starts a
-            // selection. Only the target the hint was showing opens: if output
-            // changed what's under the pointer, the hint updates instead.
-            let link = with_surface(view, |w| {
-                let shown = w.hover.clone();
-                w.update_hover(true);
-                (w.hover == shown).then(|| shown.map(|h| h.1)).flatten()
-            });
-            if let Some(uri) = link.flatten() {
-                open::open(&uri);
-            }
-            return;
+            // selection.
+            return open_hovered_link(view);
         }
         mouse_event(view, event, MouseAction::Press);
     }
@@ -6688,9 +7195,15 @@ unsafe fn register_view_class() -> Id {
         });
     }
     extern "C" fn mouse_dragged(view: Id, _: Sel, event: Id) {
+        if PANE_DRAG.with_borrow(Option::is_some) {
+            return drag_pane();
+        }
         mouse_event(view, event, MouseAction::Motion);
     }
     extern "C" fn mouse_up(view: Id, _: Sel, event: Id) {
+        if PANE_DRAG.with_borrow(Option::is_some) {
+            return drop_pane();
+        }
         mouse_event(view, event, MouseAction::Release);
     }
     extern "C" fn copy(view: Id, _: Sel, _sender: Id) {
@@ -7509,6 +8022,14 @@ fn perform(view: Id, action: &Action) {
         Action::ResizeSplit(direction, points) => {
             let _ = with_app(|app| app.move_divider(direction, points));
         }
+        Action::SwapSplit(direction) => drop(with_app(|app| app.swap_split(direction))),
+        Action::MoveSplitToNewTab | Action::MoveSplitToNewWindow => {
+            let window = *action == Action::MoveSplitToNewWindow;
+            if let Some(emptied) = with_app(|app| app.split_out(window)).flatten() {
+                // SAFETY: main thread; a live NSWindow, its panes elsewhere now.
+                unsafe { call!(emptied, c"close") };
+            }
+        }
         Action::GotoTab(n) => select_tab(Some(n - 1)),
         Action::SetTabColor(ref color) => drop(with_app(|app| app.set_tab_color(color.clone()))),
         Action::LastTab => select_tab(None),
@@ -7839,6 +8360,16 @@ unsafe fn install_menu(ns_app: Id, bindings: &Bindings) {
             );
             call!(item, c"setTag:", tag as isize);
         }
+        add_action(
+            window_menu,
+            "Move Split to New Tab",
+            Action::MoveSplitToNewTab,
+        );
+        add_action(
+            window_menu,
+            "Move Split to New Window",
+            Action::MoveSplitToNewWindow,
+        );
         separator(window_menu);
         add_action(window_menu, "Show Previous Tab", Action::PreviousTab);
         add_action(window_menu, "Show Next Tab", Action::NextTab);

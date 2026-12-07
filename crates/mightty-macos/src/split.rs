@@ -80,20 +80,51 @@ impl<T: Copy + PartialEq> Node<T> {
     }
 
     /// Divides `at`'s space with `new`, which goes right of or below it.
+    #[cfg(test)]
     pub fn split(&mut self, at: T, new: T, axis: Axis) -> bool {
+        let side = match axis {
+            Axis::Row => Direction::Right,
+            Axis::Column => Direction::Down,
+        };
+        self.insert(at, new, side)
+    }
+
+    /// Divides `at`'s space evenly with `leaf`, which goes on its `side`.
+    pub fn insert(&mut self, at: T, leaf: T, side: Direction) -> bool {
         match self {
-            Node::Leaf(leaf) if *leaf == at => {
+            Node::Leaf(l) if *l == at => {
+                let axis = match side {
+                    Direction::Left | Direction::Right => Axis::Row,
+                    Direction::Up | Direction::Down => Axis::Column,
+                };
+                let (a, b) = match side {
+                    Direction::Left | Direction::Up => (leaf, at),
+                    Direction::Right | Direction::Down => (at, leaf),
+                };
                 *self = Node::Split {
                     axis,
                     ratio: 0.5,
-                    first: Box::new(Node::Leaf(at)),
-                    second: Box::new(Node::Leaf(new)),
+                    first: Box::new(Node::Leaf(a)),
+                    second: Box::new(Node::Leaf(b)),
                 };
                 true
             }
             Node::Leaf(_) => false,
             Node::Split { first, second, .. } => {
-                first.split(at, new, axis) || second.split(at, new, axis)
+                first.insert(at, leaf, side) || second.insert(at, leaf, side)
+            }
+        }
+    }
+
+    /// Puts `a` where `b` is and `b` where `a` is.
+    pub fn swap(&mut self, a: T, b: T) {
+        match self {
+            Node::Leaf(l) if *l == a => *l = b,
+            Node::Leaf(l) if *l == b => *l = a,
+            Node::Leaf(_) => {}
+            Node::Split { first, second, .. } => {
+                first.swap(a, b);
+                second.swap(a, b);
             }
         }
     }
@@ -415,6 +446,54 @@ pub fn ratio_at(divider: &Divider, x: f64, y: f64, gap: f64, min: f64) -> f64 {
     }
 }
 
+/// Where a pane dropped at (`x`, `y`) on the pane at `rect` goes: beside
+/// it on the nearest side, or, near the middle, in its place (`None`).
+pub fn drop_side(rect: Rect, x: f64, y: f64) -> Option<Direction> {
+    let across = (x - rect.x) / rect.width.max(1.0);
+    let down = (rect.y + rect.height - y) / rect.height.max(1.0);
+    let middle = 0.3..0.7;
+    if middle.contains(&across) && middle.contains(&down) {
+        return None;
+    }
+    Some(nearest_side(rect, x, y))
+}
+
+/// The side of `rect` nearest (`x`, `y`), relative to its size.
+pub fn nearest_side(rect: Rect, x: f64, y: f64) -> Direction {
+    let across = (x - rect.x) / rect.width.max(1.0);
+    let down = (rect.y + rect.height - y) / rect.height.max(1.0);
+    [
+        (across, Direction::Left),
+        (1.0 - across, Direction::Right),
+        (down, Direction::Up),
+        (1.0 - down, Direction::Down),
+    ]
+    .into_iter()
+    .min_by(|a, b| a.0.total_cmp(&b.0))
+    .map_or(Direction::Right, |(_, side)| side)
+}
+
+/// The part of `rect` a pane dropped on `side` of it would take: its half
+/// there, or all of it for `None`.
+pub fn drop_area(rect: Rect, side: Option<Direction>) -> Rect {
+    let (w, h) = (rect.width / 2.0, rect.height / 2.0);
+    match side {
+        None => rect,
+        Some(Direction::Left) => Rect { width: w, ..rect },
+        Some(Direction::Right) => Rect {
+            x: rect.x + w,
+            width: w,
+            ..rect
+        },
+        Some(Direction::Up) => Rect {
+            y: rect.y + h,
+            height: h,
+            ..rect
+        },
+        Some(Direction::Down) => Rect { height: h, ..rect },
+    }
+}
+
 /// The pane next to `from` in `direction`: the nearest one beyond its
 /// edge that lies alongside it, the one sharing the most edge if several do.
 pub fn neighbor<T: Copy + PartialEq>(
@@ -636,5 +715,51 @@ mod tests {
         assert_eq!(neighbor(&frames, 3, Direction::Down), Some(4));
         assert_eq!(neighbor(&frames, 4, Direction::Up), Some(1));
         assert_eq!(neighbor(&frames, 1, Direction::Left), None);
+    }
+
+    #[test]
+    fn panes_move_and_swap() {
+        // 1 | 2
+        let mut tree = Node::Leaf(1);
+        tree.split(1, 2, Axis::Row);
+        // 2 moved above 1: 2 / 1.
+        assert!(tree.remove(2));
+        assert!(tree.insert(1, 2, Direction::Up));
+        assert_eq!(tree.leaves(), [2, 1]);
+        assert!(
+            tree.place_of(2)
+                .is_some_and(|p| p.axis == Axis::Column && p.first)
+        );
+        // 3 left of 1: 2 / (3 | 1).
+        assert!(tree.insert(1, 3, Direction::Left));
+        assert_eq!(tree.leaves(), [2, 3, 1]);
+        assert!(!tree.insert(9, 4, Direction::Down));
+        tree.swap(2, 1);
+        assert_eq!(tree.leaves(), [1, 3, 2]);
+        assert_eq!(
+            tree.frames(BOUNDS, 1.0)[0],
+            (1, rect(0.0, 301.0, 801.0, 300.0))
+        );
+    }
+
+    #[test]
+    fn drops_land_beside_or_in_place() {
+        let r = rect(100.0, 0.0, 200.0, 100.0);
+        assert_eq!(drop_side(r, 110.0, 50.0), Some(Direction::Left));
+        assert_eq!(drop_side(r, 290.0, 50.0), Some(Direction::Right));
+        // Up is toward the larger y: AppKit's origin is at the bottom.
+        assert_eq!(drop_side(r, 200.0, 95.0), Some(Direction::Up));
+        assert_eq!(drop_side(r, 200.0, 5.0), Some(Direction::Down));
+        assert_eq!(drop_side(r, 200.0, 50.0), None);
+        assert_eq!(nearest_side(r, 205.0, 60.0), Direction::Up);
+        assert_eq!(
+            drop_area(r, Some(Direction::Right)),
+            rect(200.0, 0.0, 100.0, 100.0)
+        );
+        assert_eq!(
+            drop_area(r, Some(Direction::Up)),
+            rect(100.0, 50.0, 200.0, 50.0)
+        );
+        assert_eq!(drop_area(r, None), r);
     }
 }

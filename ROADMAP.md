@@ -12,10 +12,6 @@ now: the next items come from Later.
 
 Larger features, or ones fewer people need.
 
-**Windows, tabs and splits**
-
-- Drag a split to rearrange it, or into another tab or window.
-
 **macOS**
 
 - Shortcuts and AppleScript: open windows, tabs and splits, send text and read output.
