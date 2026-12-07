@@ -88,16 +88,17 @@ impl Kind {
             (allow iokit-open-user-client (iokit-user-client-class \"IOSurfaceRootUserClient\")) \
             (allow mach-lookup (global-name \"com.apple.coremedia.videodecoder\")) \
             (allow sysctl-read (sysctl-name \"kern.hv_vmm_present\"))";
+        // Nothing at all. Written out: macOS 27 kills a process that asks
+        // for the named "pure-computation" profile.
+        const PICTURE: &CStr = c"(version 1) (deny default)";
+        let profile = match self {
+            Kind::Picture => PICTURE,
+            Kind::Heif => HEIF,
+        };
         let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: a profile, named or written out, as a C string; the
-        // error, if any, is freed once.
+        // SAFETY: a profile as a C string; the error, if any, is freed once.
         unsafe {
-            let failed = match self {
-                Kind::Picture => {
-                    sandbox_init(c"pure-computation".as_ptr(), SANDBOX_NAMED, &mut error)
-                }
-                Kind::Heif => sandbox_init(HEIF.as_ptr(), 0, &mut error),
-            };
+            let failed = sandbox_init(profile.as_ptr(), 0, &mut error);
             if !error.is_null() {
                 sandbox_free_error(error);
             }
