@@ -116,6 +116,10 @@ pub enum Action {
     EqualizeSplits,
     /// `resize_split:DIRECTION,POINTS` (points default to 10).
     ResizeSplit(Direction, f64),
+    /// `swap_split:left` and the other directions.
+    SwapSplit(Direction),
+    MoveSplitToNewTab,
+    MoveSplitToNewWindow,
     /// `goto_tab:N`, from 1.
     GotoTab(usize),
     /// `set_tab_color:NAME`, a built-in colour or one of `tab-color`'s, or `:none`.
@@ -225,6 +229,9 @@ impl Action {
                     amount.map_or(Ok(10.0), |a| points(Some(a)))?,
                 ))
             }
+            ("swap_split", Some(arg)) => Ok(Self::SwapSplit(direction(arg)?)),
+            ("move_split_to_new_tab", _) => bare(Self::MoveSplitToNewTab),
+            ("move_split_to_new_window", _) => bare(Self::MoveSplitToNewWindow),
             ("toggle_split_zoom", _) => bare(Self::ToggleSplitZoom),
             ("equalize_splits", _) => bare(Self::EqualizeSplits),
             ("set_tab_color", Some(name)) if name.trim().eq_ignore_ascii_case("none") => {
@@ -524,6 +531,18 @@ pub const ACTIONS: &[(&str, &str)] = &[
         "Moves the nearest divider, in points",
     ),
     (
+        "swap_split:left",
+        "Swaps the pane with the one to the left (or right, up, down)",
+    ),
+    (
+        "move_split_to_new_tab",
+        "The pane out into a tab of its own",
+    ),
+    (
+        "move_split_to_new_window",
+        "The pane out into a window of its own",
+    ),
+    (
         "toggle_split_zoom",
         "The pane alone fills the window, or not",
     ),
@@ -671,6 +690,10 @@ impl Default for Bindings {
             ("cmd+ctrl+right", ResizeSplit(Direction::Right, 10.0)),
             ("cmd+ctrl+up", ResizeSplit(Direction::Up, 10.0)),
             ("cmd+ctrl+down", ResizeSplit(Direction::Down, 10.0)),
+            ("cmd+alt+shift+left", SwapSplit(Direction::Left)),
+            ("cmd+alt+shift+right", SwapSplit(Direction::Right)),
+            ("cmd+alt+shift+up", SwapSplit(Direction::Up)),
+            ("cmd+alt+shift+down", SwapSplit(Direction::Down)),
             ("cmd+shift+[", PreviousTab),
             ("cmd+shift+]", NextTab),
             ("cmd+9", LastTab),
