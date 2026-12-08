@@ -49,6 +49,8 @@ pub struct Config {
     pub ligatures: bool,
     /// `macos-auto-secure-input`: Secure Keyboard Entry at password prompts.
     pub auto_secure_input: bool,
+    /// `macos-applescript`: scripts may see and drive the terminals.
+    pub applescript: bool,
     /// `undo-timeout`: how long a closed pane's shell keeps running, for ⌘Z to bring it back.
     pub undo_timeout: std::time::Duration,
     /// `notify-on-command-finish`: commands finishing in panes you aren't
@@ -590,6 +592,7 @@ impl Default for Config {
             colorspace: Colorspace::Srgb,
             ligatures: true,
             auto_secure_input: true,
+            applescript: true,
             undo_timeout: std::time::Duration::from_secs(5),
             notify_finish: true,
             notify_finish_after: std::time::Duration::from_secs(10),
@@ -998,6 +1001,19 @@ const SETTINGS: &[Setting] = &[
             Ok(())
         },
         get: |c| Some(c.auto_secure_input.to_string()),
+    },
+    Setting {
+        name: "macos-applescript",
+        value: "BOOL",
+        help: "let AppleScript, JavaScript for Automation and Shortcuts open, read and type into terminals; \
+               macOS asks you before another app can (programs in Mightty's own terminals can already, as \
+               with mightty ctl)",
+        color: false,
+        set: |c, v| {
+            c.applescript = v.parse().map_err(|_| "expects true or false")?;
+            Ok(())
+        },
+        get: |c| Some(c.applescript.to_string()),
     },
     Setting {
         name: "undo-timeout",

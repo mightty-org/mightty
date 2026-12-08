@@ -41,6 +41,7 @@ use crate::notify;
 use crate::open;
 use crate::palette::{self, Palette};
 use crate::renderer::{self, Highlights, HoveredLink, Renderer, Snapshot};
+use crate::scripting;
 use crate::scrollbar::{self, Scrollbar};
 use crate::session::{self, Layout, Session};
 use crate::split::{self, Axis, Direction, Divider, Node, Place, Rect};
@@ -177,6 +178,8 @@ const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(50);
 /// (each tab its own window); with mightty's own (`macos-titlebar-style`
 /// tabs or hidden) a window has one per tab, `shown` the one on screen.
 struct Window {
+    /// Stays the same while the tab is open: how scripts know it.
+    id: u64,
     window: Id,
     /// The content view, a `MighttySplitView`: holds each pane's container,
     /// showing through between them as dividers. The window's tabs share it.
@@ -821,6 +824,7 @@ pub fn run(config: Config) -> io::Result<()> {
         let delegate: Id = msg!(register_delegate_class(), c"new");
         call!(ns_app, c"setDelegate:", delegate);
         notify::set_delegate(delegate);
+        scripting::install(delegate);
 
         let host = Arc::new(GuiHost::default());
         let _ = HOST.set(host.clone());
@@ -1008,6 +1012,7 @@ impl App {
             call!(root, c"release");
             let view = self.add_surface(window, content, renderer, pane, hold, true);
             self.windows.push(Window {
+                id: next_tab_id(),
                 window,
                 root,
                 shown: true,
@@ -1685,6 +1690,7 @@ impl App {
         let renderer = self.new_renderer(scale);
         let view = self.add_surface(window, frame, renderer, pane.clone(), hold, false);
         self.windows.push(Window {
+            id: next_tab_id(),
             window,
             root,
             shown: false,
@@ -6600,6 +6606,238 @@ impl Surface {
         let x = (point.x * scale - px).max(0.0);
         let y = ((bounds.size.height - point.y) * scale - py).max(0.0);
         ((x / cw as f64) as usize, (y / ch as f64) as usize)
+    }
+}
+
+// ---- Scripting (see scripting.rs) ----
+
+/// Gives each tab its `Window::id`.
+fn next_tab_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A tab, as scripts see it.
+pub(crate) struct ScriptTab {
+    pub window: Id,
+    /// In its window's tab bar, from 0.
+    pub index: usize,
+    pub title: String,
+    pub color: Option<String>,
+    pub selected: bool,
+    pub focused: Option<PaneId>,
+    pub panes: Vec<PaneId>,
+}
+
+/// A change a script makes to a tab.
+pub(crate) enum TabChange {
+    Title(String),
+    Color(Option<String>),
+    Select,
+}
+
+/// The mux, and whether scripts may use it (`macos-applescript`).
+pub(crate) fn script_mux() -> Option<Arc<Mux>> {
+    with_app(|app| app.config.applescript.then(|| app.mux.clone())).flatten()
+}
+
+/// The size of a new window, in cells.
+pub(crate) fn script_window_size() -> (u16, u16) {
+    with_app(|app| (app.config.cols, app.config.rows)).unwrap_or((100, 30))
+}
+
+/// `window`'s tabs, in order, by id.
+pub(crate) fn script_tabs(window: Id) -> Vec<u64> {
+    with_app(|app| {
+        app.tabs_of(window)
+            .iter()
+            .map(|&t| app.windows[t].id)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+pub(crate) fn script_tab(id: u64) -> Option<ScriptTab> {
+    with_app(|app| {
+        let t = app.windows.iter().position(|w| w.id == id)?;
+        let w = &app.windows[t];
+        let panes: Vec<PaneId> = w
+            .tree
+            .leaves()
+            .iter()
+            .filter_map(|v| app.surfaces.iter().find(|s| s.view == *v))
+            .map(|s| s.pane.id)
+            .collect();
+        let focused = app
+            .surfaces
+            .iter()
+            .find(|s| s.view == w.active)
+            .map(|s| s.pane.id);
+        Some(ScriptTab {
+            window: w.window,
+            index: app.tabs_of(w.window).iter().position(|&i| i == t)?,
+            title: app.pane_title(w.active),
+            color: w.color.clone(),
+            selected: w.shown,
+            focused,
+            panes,
+        })
+    })
+    .flatten()
+}
+
+/// Every pane in a window: front window first, then by tab and layout.
+pub(crate) fn script_terminals() -> Vec<PaneId> {
+    let ordered = script_ordered_windows();
+    with_app(|app| {
+        let mut out = Vec::new();
+        for window in ordered {
+            for t in app.tabs_of(window) {
+                for view in app.windows[t].tree.leaves() {
+                    if let Some(s) = app.surfaces.iter().find(|s| s.view == view) {
+                        out.push(s.pane.id);
+                    }
+                }
+            }
+        }
+        out
+    })
+    .unwrap_or_default()
+}
+
+/// The tab pane `id` is in, by its id.
+pub(crate) fn script_tab_of(id: PaneId) -> Option<u64> {
+    with_app(|app| {
+        let view = app.surfaces.iter().find(|s| s.pane.id == id)?.view;
+        app.tab_index(view).map(|t| app.windows[t].id)
+    })
+    .flatten()
+}
+
+/// The pane keys go to, in the front window.
+pub(crate) fn script_focused() -> Option<PaneId> {
+    let ordered = script_ordered_windows();
+    with_app(|app| {
+        // Mightty may not be the active app: its frontmost window's then.
+        let view = app
+            .key_window()
+            .map(|k| k.1)
+            .or_else(|| ordered.iter().find_map(|&w| app.shown(w)).map(|w| w.active))?;
+        app.surfaces
+            .iter()
+            .find(|s| s.view == view)
+            .map(|s| s.pane.id)
+    })
+    .flatten()
+}
+
+/// Mightty's windows, front first.
+fn script_ordered_windows() -> Vec<Id> {
+    // SAFETY: main thread; documented signatures.
+    unsafe {
+        let windows: Id = msg!(
+            msg!(class(c"NSApplication"), c"sharedApplication"),
+            c"orderedWindows"
+        );
+        let count: usize = msg!(windows, c"count");
+        (0..count)
+            .map(|i| msg!(windows, c"objectAtIndex:", i))
+            .collect()
+    }
+}
+
+/// The title pane `id` shows: the one given it, else its program's.
+pub(crate) fn script_title(id: PaneId) -> Option<String> {
+    with_app(|app| {
+        let view = app.surfaces.iter().find(|s| s.pane.id == id)?.view;
+        Some(app.pane_title(view))
+    })
+    .flatten()
+}
+
+/// Gives pane `id` a title, or with "" takes it off.
+pub(crate) fn script_set_title(id: PaneId, title: &str) {
+    with_app(|app| {
+        let s = app.surfaces.iter_mut().find(|s| s.pane.id == id)?;
+        let title = title.trim();
+        s.title_override = (!title.is_empty()).then(|| title.to_owned());
+        s.title.clear();
+        s.render();
+        let window = s.window;
+        for bar in app.bars.iter_mut().filter(|b| b.0 == window) {
+            bar.2 = None;
+        }
+        app.update_tab_bar(window);
+        Some(())
+    });
+}
+
+/// Changes tab `id`. An error says why not.
+pub(crate) fn script_change_tab(id: u64, change: TabChange) -> Result<(), String> {
+    // A tab's title is its focused pane's.
+    if let TabChange::Title(title) = &change {
+        let pane = script_tab(id).and_then(|t| t.focused);
+        script_set_title(pane.ok_or("The tab has closed")?, title);
+        return Ok(());
+    }
+    with_app(|app| {
+        let t = app.windows.iter().position(|w| w.id == id);
+        let t = t.ok_or("The tab has closed")?;
+        let window = app.windows[t].window;
+        match change {
+            TabChange::Color(Some(name)) if tabbar::color_named(&name).is_none() => {
+                return Err(format!("“{name}” isn't a tab colour"));
+            }
+            TabChange::Color(color) => {
+                app.windows[t].color = color;
+                app.update_tab_bar(window);
+            }
+            TabChange::Select => {
+                if let Some(index) = app.tabs_of(window).iter().position(|&i| i == t) {
+                    app.select_tab(window, index);
+                }
+            }
+            TabChange::Title(_) => {}
+        }
+        Ok(())
+    })
+    .unwrap_or(Ok(()))
+}
+
+/// Brings pane `id`'s window forward, shows its tab and gives it the keys.
+pub(crate) fn script_focus(id: PaneId) -> bool {
+    with_app(|app| app.focus_pane(id)).unwrap_or(false)
+}
+
+/// Closes pane `id` (its tab or window with it, if the last), without
+/// asking; undo brings it back.
+pub(crate) fn script_close_pane(id: PaneId) {
+    let view = with_app(|app| {
+        app.surfaces
+            .iter()
+            .find(|s| s.pane.id == id)
+            .map(|s| s.view)
+    });
+    if let Some(view) = view.flatten() {
+        close_surfaces(vec![view]);
+    }
+}
+
+/// Closes tab `id` (its window with it, if the last), without asking.
+pub(crate) fn script_close_tab(id: u64) {
+    let last = with_app(|app| {
+        let t = app.windows.iter().position(|w| w.id == id)?;
+        let window = app.windows[t].window;
+        if app.tabs_of(window).len() > 1 {
+            app.close_tab(t);
+            None
+        } else {
+            Some(window)
+        }
+    });
+    if let Some(window) = last.flatten() {
+        // SAFETY: main thread; a live NSWindow.
+        unsafe { call!(window, c"close") };
     }
 }
 

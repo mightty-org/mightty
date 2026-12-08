@@ -1,0 +1,233 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<!-- What AppleScript, JavaScript for Automation and Shortcuts' Run
+     AppleScript action can do with Mightty. Commands are handled by
+     crates/mightty-macos/src/scripting.rs. -->
+<dictionary title="Mightty Terminology" xmlns:xi="http://www.w3.org/2003/XInclude">
+  <xi:include href="file:///System/Library/ScriptingDefinitions/CocoaStandard.sdef" xpointer="xpointer(/dictionary/suite)"/>
+
+  <suite name="Mightty Suite" code="Mgty" description="Mightty's windows, tabs and terminals.">
+
+    <class-extension extends="application" description="Mightty.">
+      <element type="terminal" access="r" description="Every terminal in a window, front window first.">
+        <cocoa key="scriptTerminals"/>
+      </element>
+      <property name="focused terminal" code="MgFt" type="terminal" access="r" description="The terminal keys go to, in the front window.">
+        <cocoa key="scriptFocusedTerminal"/>
+      </property>
+    </class-extension>
+
+    <class-extension extends="window" description="A Mightty window.">
+      <element type="tab" access="r">
+        <cocoa key="scriptTabs"/>
+      </element>
+      <property name="selected tab" code="MgSt" type="tab" description="The tab shown. Set it to show another.">
+        <cocoa key="scriptSelectedTab"/>
+      </property>
+    </class-extension>
+
+    <class name="tab" code="MgTb" plural="tabs" description="A tab of a window, holding one or more terminals.">
+      <cocoa class="MighttyScriptTab"/>
+      <element type="terminal" access="r">
+        <cocoa key="scriptTerminals"/>
+      </element>
+      <property name="id" code="ID  " type="integer" access="r" description="Stays the same while the tab is open.">
+        <cocoa key="uniqueID"/>
+      </property>
+      <property name="index" code="pidx" type="integer" access="r" description="Its place in the tab bar, from 1.">
+        <cocoa key="scriptIndex"/>
+      </property>
+      <property name="title" code="MgTt" type="text" description="What the tab shows. Set it to name the tab's focused terminal, or to &quot;&quot; to show its program's title again.">
+        <cocoa key="scriptTitle"/>
+      </property>
+      <property name="color" code="MgCl" description="The colour the tab is marked with (red, orange, yellow, green, blue, purple, gray or one of tab-color's), or missing value.">
+        <type type="text"/>
+        <type type="missing value"/>
+        <cocoa key="scriptColor"/>
+      </property>
+      <property name="selected" code="MgSl" type="boolean" description="Whether it's the tab its window shows. Set it to true to show it.">
+        <cocoa key="scriptSelected"/>
+      </property>
+      <property name="focused terminal" code="MgFt" type="terminal" access="r" description="The terminal keys go to when the tab is shown.">
+        <cocoa key="scriptFocusedTerminal"/>
+      </property>
+      <property name="window" code="MgWn" type="window" access="r" description="The window it's in.">
+        <cocoa key="scriptWindow"/>
+      </property>
+      <responds-to command="close">
+        <cocoa method="handleCloseScriptCommand:"/>
+      </responds-to>
+    </class>
+
+    <class name="terminal" code="MgTm" plural="terminals" description="A terminal: a pane in a tab, with a program running in it.">
+      <cocoa class="MighttyScriptTerminal"/>
+      <property name="id" code="ID  " type="integer" access="r" description="The pane id mightty ctl and the MCP tools use too.">
+        <cocoa key="uniqueID"/>
+      </property>
+      <property name="title" code="MgTt" type="text" description="Its title: the one given it, else its program's. Set it to name the terminal, or to &quot;&quot; to show its program's title again.">
+        <cocoa key="scriptTitle"/>
+      </property>
+      <property name="working directory" code="MgWd" access="r" description="The directory its shell reports being in, or missing value.">
+        <type type="text"/>
+        <type type="missing value"/>
+        <cocoa key="scriptDirectory"/>
+      </property>
+      <property name="command" code="MgCm" type="text" access="r" description="The command it was started with.">
+        <cocoa key="scriptCommand"/>
+      </property>
+      <property name="busy" code="MgBz" type="boolean" access="r" description="Whether a command is running in it, rather than its shell waiting at a prompt.">
+        <cocoa key="scriptBusy"/>
+      </property>
+      <property name="exited" code="MgXd" type="boolean" access="r" description="Whether its program has ended.">
+        <cocoa key="scriptExited"/>
+      </property>
+      <property name="screen text" code="MgSx" type="text" access="r" description="The text on its screen.">
+        <cocoa key="scriptScreen"/>
+      </property>
+      <property name="history" code="MgHs" type="text" access="r" description="The text of its scrollback and screen.">
+        <cocoa key="scriptHistory"/>
+      </property>
+      <property name="last output" code="MgLo" access="r" description="The output of the last command run in it, or missing value without shell integration.">
+        <type type="text"/>
+        <type type="missing value"/>
+        <cocoa key="scriptLastOutput"/>
+      </property>
+      <property name="last exit status" code="MgLx" access="r" description="The exit status of the last command run in it, or missing value if none has finished or there's no shell integration.">
+        <type type="integer"/>
+        <type type="missing value"/>
+        <cocoa key="scriptLastExitStatus"/>
+      </property>
+      <property name="tab" code="MgTb" type="tab" access="r" description="The tab it's in.">
+        <cocoa key="scriptTab"/>
+      </property>
+      <responds-to command="close">
+        <cocoa method="handleCloseScriptCommand:"/>
+      </responds-to>
+      <responds-to command="split">
+        <cocoa method="handleMighttyScriptCommand:"/>
+      </responds-to>
+      <responds-to command="focus">
+        <cocoa method="handleMighttyScriptCommand:"/>
+      </responds-to>
+    </class>
+
+    <enumeration name="split direction" code="MgSd">
+      <enumerator name="right" code="MgRt" description="The new terminal to the right."/>
+      <enumerator name="down" code="MgDn" description="The new terminal below."/>
+    </enumeration>
+
+    <record-type name="command result" code="MgCr">
+      <property name="output" code="MgOu" type="text" description="What the command printed.">
+        <cocoa key="output"/>
+      </property>
+      <property name="exit status" code="MgEs" description="Its exit status, or missing value if it was still running when the wait gave up.">
+        <type type="integer"/>
+        <type type="missing value"/>
+        <cocoa key="exitStatus"/>
+      </property>
+    </record-type>
+
+    <command name="new window" code="MgtyNwWn" description="Opens a window with a shell, or a command.">
+      <cocoa class="MighttyScriptCommand"/>
+      <parameter name="with command" code="MgCm" type="text" optional="yes" description="Run with your shell instead of an interactive shell. The terminal stays open after it ends.">
+        <cocoa key="command"/>
+      </parameter>
+      <parameter name="in directory" code="MgDr" type="text" optional="yes" description="Where it starts (a path; ~ is your home folder).">
+        <cocoa key="directory"/>
+      </parameter>
+      <result type="terminal" description="The new terminal."/>
+    </command>
+
+    <command name="new tab" code="MgtyNwTb" description="Opens a tab with a shell, or a command.">
+      <cocoa class="MighttyScriptCommand"/>
+      <parameter name="in" code="MgIn" type="window" optional="yes" description="The window it goes in; the front one if not given.">
+        <cocoa key="window"/>
+      </parameter>
+      <parameter name="with command" code="MgCm" type="text" optional="yes" description="Run with your shell instead of an interactive shell. The terminal stays open after it ends.">
+        <cocoa key="command"/>
+      </parameter>
+      <parameter name="in directory" code="MgDr" type="text" optional="yes" description="Where it starts (a path; ~ is your home folder).">
+        <cocoa key="directory"/>
+      </parameter>
+      <result type="terminal" description="The new terminal."/>
+    </command>
+
+    <command name="split" code="MgtySplt" description="Splits a terminal's space with a new one.">
+      <cocoa class="MighttyScriptCommand"/>
+      <direct-parameter type="terminal" description="The terminal to split."/>
+      <parameter name="direction" code="MgSd" type="split direction" optional="yes" description="Where the new one goes: right (the default) or down.">
+        <cocoa key="direction"/>
+      </parameter>
+      <parameter name="with command" code="MgCm" type="text" optional="yes" description="Run with your shell instead of an interactive shell. The terminal stays open after it ends.">
+        <cocoa key="command"/>
+      </parameter>
+      <parameter name="in directory" code="MgDr" type="text" optional="yes" description="Where it starts (a path; ~ is your home folder). The split terminal's directory if not given.">
+        <cocoa key="directory"/>
+      </parameter>
+      <result type="terminal" description="The new terminal."/>
+    </command>
+
+    <command name="input" code="MgtyInpt" description="Types text into a terminal, as if pasted.">
+      <cocoa class="MighttyScriptCommand"/>
+      <direct-parameter type="text" description="The text."/>
+      <parameter name="to" code="MgTo" type="terminal" description="The terminal.">
+        <cocoa key="terminal"/>
+      </parameter>
+      <parameter name="enter" code="MgEn" type="boolean" optional="yes" description="Then press Enter, once the text has been taken in.">
+        <cocoa key="enter"/>
+      </parameter>
+    </command>
+
+    <command name="send key" code="MgtySkey" description="Presses keys in a terminal: names such as &quot;enter&quot;, &quot;tab&quot;, &quot;escape&quot;, &quot;up&quot;, &quot;ctrl+c&quot; or &quot;f5&quot;.">
+      <cocoa class="MighttyScriptCommand"/>
+      <direct-parameter description="A key, or a list of keys pressed in turn.">
+        <type type="text"/>
+        <type type="text" list="yes"/>
+      </direct-parameter>
+      <parameter name="to" code="MgTo" type="terminal" description="The terminal.">
+        <cocoa key="terminal"/>
+      </parameter>
+    </command>
+
+    <command name="run command" code="MgtyRunc" description="Types a command into a terminal's shell and waits for it to finish. Needs shell integration (zsh, bash or fish). Waits longer than two minutes need a with timeout block around it.">
+      <cocoa class="MighttyScriptCommand"/>
+      <direct-parameter type="text" description="The command line."/>
+      <parameter name="in" code="MgIn" type="terminal" optional="yes" description="Where it runs. If not given, a hidden shell runs it and closes after.">
+        <cocoa key="terminal"/>
+      </parameter>
+      <parameter name="giving up after" code="MgGu" type="integer" optional="yes" description="Seconds to wait at most (the default 600).">
+        <cocoa key="seconds"/>
+      </parameter>
+      <result type="command result"/>
+    </command>
+
+    <command name="wait for text" code="MgtyWtxt" description="Waits until text appears in a terminal's screen or scrollback.">
+      <cocoa class="MighttyScriptCommand"/>
+      <direct-parameter type="text" description="The text to wait for."/>
+      <parameter name="in" code="MgIn" type="terminal" description="The terminal.">
+        <cocoa key="terminal"/>
+      </parameter>
+      <parameter name="giving up after" code="MgGu" type="integer" optional="yes" description="Seconds to wait at most (the default 60).">
+        <cocoa key="seconds"/>
+      </parameter>
+      <result type="boolean" description="Whether it appeared; false if the wait gave up or the terminal's program ended."/>
+    </command>
+
+    <command name="wait for command" code="MgtyWcmd" description="Waits until the command running in a terminal finishes. Needs shell integration.">
+      <cocoa class="MighttyScriptCommand"/>
+      <parameter name="in" code="MgIn" type="terminal" description="The terminal.">
+        <cocoa key="terminal"/>
+      </parameter>
+      <parameter name="giving up after" code="MgGu" type="integer" optional="yes" description="Seconds to wait at most (the default 60).">
+        <cocoa key="seconds"/>
+      </parameter>
+      <result type="boolean" description="Whether it finished; false if the wait gave up."/>
+    </command>
+
+    <command name="focus" code="MgtyFocs" description="Brings a terminal's window forward, shows its tab and gives it the keys.">
+      <cocoa class="MighttyScriptCommand"/>
+      <direct-parameter type="terminal" description="The terminal."/>
+    </command>
+
+  </suite>
+</dictionary>
