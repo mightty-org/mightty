@@ -1006,7 +1006,8 @@ const SETTINGS: &[Setting] = &[
         name: "macos-applescript",
         value: "BOOL",
         help: "let AppleScript, JavaScript for Automation and Shortcuts open, read and type into terminals; \
-               macOS asks you first for each app that tries",
+               macOS asks you before another app can (programs in Mightty's own terminals can already, as \
+               with mightty ctl)",
         color: false,
         set: |c, v| {
             c.applescript = v.parse().map_err(|_| "expects true or false")?;
