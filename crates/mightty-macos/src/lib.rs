@@ -22,6 +22,7 @@ mod notify;
 mod open;
 mod palette;
 mod renderer;
+mod scripting;
 mod scrollbar;
 mod session;
 mod settings;

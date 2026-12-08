@@ -106,6 +106,15 @@ unsafe extern "C" {
     pub fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra_bytes: usize) -> Id;
     pub fn objc_registerClassPair(cls: Id);
     pub fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> Bool;
+    pub fn class_replaceMethod(
+        cls: Id,
+        name: Sel,
+        imp: *const c_void,
+        types: *const c_char,
+    ) -> *const c_void;
+    pub fn class_createInstance(cls: Id, extra_bytes: usize) -> Id;
+    pub fn object_getIndexedIvars(obj: Id) -> *mut c_void;
+    pub fn sel_getName(sel: Sel) -> *const c_char;
     fn class_addProtocol(cls: Id, protocol: Id) -> Bool;
     fn objc_getProtocol(name: *const c_char) -> Id;
     pub fn objc_autoreleasePoolPush() -> *mut c_void;

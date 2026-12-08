@@ -12,10 +12,6 @@ now: the next items come from Later.
 
 Larger features, or ones fewer people need.
 
-**macOS**
-
-- Shortcuts and AppleScript: open windows, tabs and splits, send text and read output.
-
 **Terminal**
 
 - Unicode 18 character widths.

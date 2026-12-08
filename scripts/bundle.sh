@@ -45,6 +45,8 @@ cp assets/mightty.icns "$app/Contents/Resources/mightty.icns"
 mkdir -p "$app/Contents/Resources/themes"
 cp assets/themes/* "$app/Contents/Resources/themes/"
 cp assets/THEMES-LICENSE "$app/Contents/Resources/THEMES-LICENSE"
+# What scripts can do (AppleScript, JavaScript for Automation, Shortcuts).
+cp assets/Mightty.sdef "$app/Contents/Resources/Mightty.sdef"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -98,6 +100,8 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>NSHighResolutionCapable</key><true/>
   <key>NSHumanReadableCopyright</key><string>Copyright © 2026 the Mightty contributors. MIT License.</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSAppleScriptEnabled</key><true/>
+  <key>OSAScriptingDefinition</key><string>Mightty.sdef</string>
 </dict>
 </plist>
 EOF
