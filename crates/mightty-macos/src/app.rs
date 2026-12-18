@@ -84,6 +84,10 @@ struct App {
     /// Secure Keyboard Entry: asked for from the menu, and whether it's on.
     secure_input: bool,
     secure_input_on: bool,
+    /// macOS is asking the user to confirm it's them, for a saved
+    /// password: Secure Keyboard Entry stays off meanwhile, or the
+    /// dialog's password field doesn't get the keys.
+    confirming_user: bool,
     /// Tabs, panes and windows closed, oldest first, to undo or reopen.
     closed: Vec<Closed>,
     /// The tab bars of windows with mightty's own tabs, with what they last showed.
@@ -879,6 +883,7 @@ pub fn run(config: Config) -> io::Result<()> {
             attention_count: 0,
             secure_input: false,
             secure_input_on: false,
+            confirming_user: false,
             closed: Vec::new(),
             bars: Vec::new(),
             quick: None,
@@ -2616,8 +2621,9 @@ impl App {
                 .find(|s| s.view == view)
                 .is_some_and(|s| s.pane.hides_input())
         };
-        let on =
-            active != NO && (self.secure_input || (self.config.auto_secure_input && password()));
+        let on = active != NO
+            && !self.confirming_user
+            && (self.secure_input || (self.config.auto_secure_input && password()));
         if on != self.secure_input_on {
             self.secure_input_on = on;
             // SAFETY: Carbon calls taking nothing; each on is matched by an off.
@@ -4847,16 +4853,28 @@ fn type_password(view: Id, name: String) {
     if CONFIRMED.get() {
         return password_confirmed(true);
     }
+    set_confirming_user(true);
     if !keychain::confirm(&reason, password_confirmed) {
+        set_confirming_user(false);
         TYPING.set(None);
         // SAFETY: plain AppKit call.
         unsafe { NSBeep() };
     }
 }
 
+/// Turns Secure Keyboard Entry off while macOS asks the user to confirm
+/// it's them, and back as it was after.
+fn set_confirming_user(confirming: bool) {
+    with_app(|app| {
+        app.confirming_user = confirming;
+        app.update_secure_input();
+    });
+}
+
 /// The user confirmed it's them, or didn't: types the password waiting,
 /// if its pane is still at a password prompt.
 fn password_confirmed(confirmed: bool) {
+    set_confirming_user(false);
     let Some((id, name, asking)) = TYPING.take() else {
         return;
     };

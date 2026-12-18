@@ -357,6 +357,19 @@ pub fn confirm(reason: &str, done: fn(bool)) -> bool {
         }
         *confirming = Some((context as usize, done));
         drop(confirming);
+        // The dialog comes from a system agent, which macOS brings to the
+        // front only if we, being there, let it; otherwise its password
+        // field has no focus until clicked.
+        let ns_app: Id = msg!(class(c"NSApplication"), c"sharedApplication");
+        let yield_to = sel(c"yieldActivationToApplicationWithBundleIdentifier:");
+        let can_yield: Bool = msg!(ns_app, c"respondsToSelector:", yield_to);
+        if can_yield != NO {
+            call!(
+                ns_app,
+                c"yieldActivationToApplicationWithBundleIdentifier:",
+                nsstring("com.apple.LocalAuthentication.UIAgent")
+            );
+        }
         call!(
             context,
             c"evaluatePolicy:localizedReason:reply:",
