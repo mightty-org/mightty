@@ -4767,8 +4767,9 @@ thread_local! {
     /// Notices waiting to be shown, by pane.
     static NOTICES: RefCell<Vec<(PaneId, String, String)>> = const { RefCell::new(Vec::new()) };
     /// The saved password waiting for the user to confirm it's them, by
-    /// name, and the pane to type it in.
-    static TYPING: RefCell<Option<(PaneId, String)>> = const { RefCell::new(None) };
+    /// name, the pane to type it in, and the foreground process group that
+    /// was asking for it when it was chosen.
+    static TYPING: RefCell<Option<(PaneId, String, i32)>> = const { RefCell::new(None) };
     /// Whether the user has confirmed it's them since Mightty started:
     /// asked once a run, not at every password.
     static CONFIRMED: Cell<bool> = const { Cell::new(false) };
@@ -4824,23 +4825,25 @@ fn insert_password(view: Id) {
 /// Types the password saved as `name` at the pane's prompt, once the user
 /// confirms it's them.
 fn type_password(view: Id, name: String) {
-    let Some((id, at_prompt)) = with_surface(view, |s| (s.pane.id, s.pane.hides_input())) else {
+    let Some((id, at_prompt, asking)) = with_surface(view, |s| {
+        (s.pane.id, s.pane.hides_input(), s.pane.foreground_group())
+    }) else {
         return;
     };
-    if !at_prompt {
+    let (true, Some(asking)) = (at_prompt, asking) else {
         return notice(
             view,
             "No password prompt in this pane",
             "Saved passwords are typed only where a program on this Mac is asking for one with what \
              you type hidden, such as sudo.",
         );
-    }
+    };
     let reason = format!("type the saved password “{name}”");
     if TYPING.with_borrow(Option::is_some) {
         // SAFETY: plain AppKit call.
         return unsafe { NSBeep() };
     }
-    TYPING.set(Some((id, name)));
+    TYPING.set(Some((id, name, asking)));
     if CONFIRMED.get() {
         return password_confirmed(true);
     }
@@ -4854,7 +4857,7 @@ fn type_password(view: Id, name: String) {
 /// The user confirmed it's them, or didn't: types the password waiting,
 /// if its pane is still at a password prompt.
 fn password_confirmed(confirmed: bool) {
-    let Some((id, name)) = TYPING.take() else {
+    let Some((id, name, asking)) = TYPING.take() else {
         return;
     };
     if !confirmed {
@@ -4868,11 +4871,14 @@ fn password_confirmed(confirmed: bool) {
         notice(
             view,
             "Nothing was typed",
-            "The pane is no longer at a password prompt.",
+            "The program that asked for the password is no longer waiting for it.",
         )
     };
-    // The program may have read its password, or quit, meanwhile.
-    if with_surface(view, |s| s.pane.hides_input()) != Some(true) {
+    // Only to the program that was asking: it may have read its password,
+    // or quit, or another taken the terminal, meanwhile.
+    let still_asking =
+        |s: &mut Surface| s.pane.hides_input() && s.pane.foreground_group() == Some(asking);
+    if with_surface(view, still_asking) != Some(true) {
         return gone();
     }
     // Outside the app's state: macOS may ask whether to allow it first.
@@ -4882,7 +4888,7 @@ fn password_confirmed(confirmed: bool) {
     };
     let typed = with_surface(view, |s| {
         // And again, as that may have taken a while.
-        s.pane.hides_input().then(|| {
+        still_asking(s).then(|| {
             let prompt = s.prompt_line();
             s.write(secret.bytes());
             s.write(b"\r");

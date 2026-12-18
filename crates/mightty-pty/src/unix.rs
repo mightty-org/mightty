@@ -241,6 +241,14 @@ impl Pty {
         termios.lflag & ECHO == 0 && termios.lflag & ICANON != 0
     }
 
+    /// The terminal's foreground process group: the shell's, or the
+    /// program's it's running.
+    pub fn foreground_group(&self) -> Option<i32> {
+        // SAFETY: a valid fd.
+        let group = unsafe { tcgetpgrp(self.master.as_raw_fd()) };
+        (group > 0).then_some(group)
+    }
+
     /// The process the terminal's foreground belongs to: the shell, or the
     /// program it's running. As the process describes itself, so only a hint.
     pub fn foreground(&self) -> Option<Foreground> {
