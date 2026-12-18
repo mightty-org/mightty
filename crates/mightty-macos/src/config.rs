@@ -51,6 +51,8 @@ pub struct Config {
     pub auto_secure_input: bool,
     /// `macos-applescript`: scripts may see and drive the terminals.
     pub applescript: bool,
+    /// `macos-passwords`: passwords saved in the keychain can be typed at prompts.
+    pub passwords: bool,
     /// `undo-timeout`: how long a closed pane's shell keeps running, for ⌘Z to bring it back.
     pub undo_timeout: std::time::Duration,
     /// `notify-on-command-finish`: commands finishing in panes you aren't
@@ -593,6 +595,7 @@ impl Default for Config {
             ligatures: true,
             auto_secure_input: true,
             applescript: true,
+            passwords: true,
             undo_timeout: std::time::Duration::from_secs(5),
             notify_finish: true,
             notify_finish_after: std::time::Duration::from_secs(10),
@@ -1014,6 +1017,19 @@ const SETTINGS: &[Setting] = &[
             Ok(())
         },
         get: |c| Some(c.applescript.to_string()),
+    },
+    Setting {
+        name: "macos-passwords",
+        value: "BOOL",
+        help: "type passwords saved in your keychain at password prompts (insert_password, cmd+alt+p); you \
+               confirm with Touch ID or your login password the first time after Mightty starts; only at \
+               prompts on this Mac that hide what you type, never one on a remote machine",
+        color: false,
+        set: |c, v| {
+            c.passwords = v.parse().map_err(|_| "expects true or false")?;
+            Ok(())
+        },
+        get: |c| Some(c.passwords.to_string()),
     },
     Setting {
         name: "undo-timeout",

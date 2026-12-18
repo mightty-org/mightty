@@ -282,6 +282,18 @@ impl Pane {
         self.pty.lock().unwrap().hides_input()
     }
 
+    /// The terminal's foreground process group, to tell whether the
+    /// program in front has changed.
+    pub fn foreground_group(&self) -> Option<i32> {
+        self.pty.lock().unwrap().foreground_group()
+    }
+
+    /// The name of the program in the terminal's foreground, as it
+    /// describes itself.
+    pub fn foreground_name(&self) -> Option<String> {
+        self.pty.lock().unwrap().foreground().map(|f| f.name)
+    }
+
     /// `None` while running; `Some(code)` after exit, where `code` is `None` for a signal.
     pub fn exit_status(&self) -> Option<Option<i32>> {
         *self.exit.lock().unwrap()

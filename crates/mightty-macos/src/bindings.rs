@@ -135,6 +135,8 @@ pub enum Action {
     ReloadConfig,
     /// Secure Keyboard Entry, on or off.
     ToggleSecureInput,
+    /// Picks a saved password to type at the pane's password prompt.
+    InsertPassword,
     /// Makes Mightty the app that runs scripts and opens `ssh://` links.
     MakeDefaultTerminal,
     /// The About panel: version and licence.
@@ -255,6 +257,7 @@ impl Action {
             ("open_settings", _) => bare(Self::OpenSettings),
             ("reload_config", _) => bare(Self::ReloadConfig),
             ("toggle_secure_input", _) => bare(Self::ToggleSecureInput),
+            ("insert_password", _) => bare(Self::InsertPassword),
             ("make_default_terminal", _) => bare(Self::MakeDefaultTerminal),
             ("about", _) => bare(Self::About),
             ("check_for_updates", _) => bare(Self::CheckForUpdates),
@@ -593,6 +596,11 @@ pub const ACTIONS: &[(&str, &str)] = &[
         "Secure Keyboard Entry: other apps can't read what you type",
     ),
     (
+        "insert_password",
+        "Types a password saved in your keychain at the pane's password prompt; the first time after \
+         Mightty starts, you confirm with Touch ID or your login password",
+    ),
+    (
         "make_default_terminal",
         "Makes Mightty the app that runs .command files and programs opened from Finder, and opens ssh:// links",
     ),
@@ -670,6 +678,7 @@ impl Default for Bindings {
             ("cmd+m", MinimizeWindow),
             ("cmd+h", Hide),
             ("cmd+alt+h", HideOthers),
+            ("cmd+alt+p", InsertPassword),
             ("cmd+q", Quit),
             ("cmd+c", Copy),
             ("cmd+x", Cut),

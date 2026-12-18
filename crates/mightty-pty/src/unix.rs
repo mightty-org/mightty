@@ -241,6 +241,14 @@ impl Pty {
         termios.lflag & ECHO == 0 && termios.lflag & ICANON != 0
     }
 
+    /// The terminal's foreground process group: the shell's, or the
+    /// program's it's running.
+    pub fn foreground_group(&self) -> Option<i32> {
+        // SAFETY: a valid fd.
+        let group = unsafe { tcgetpgrp(self.master.as_raw_fd()) };
+        (group > 0).then_some(group)
+    }
+
     /// The process the terminal's foreground belongs to: the shell, or the
     /// program it's running. As the process describes itself, so only a hint.
     pub fn foreground(&self) -> Option<Foreground> {
@@ -320,7 +328,37 @@ fn process_name(pid: c_int) -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: `buf` is writable for its length.
     let len = unsafe { proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    (len > 0).then(|| String::from_utf8_lossy(&buf[..len as usize]).into_owned())
+    if len > 0 {
+        return Some(String::from_utf8_lossy(&buf[..len as usize]).into_owned());
+    }
+    // libproc won't describe another user's process, such as sudo running
+    // as root; the kernel's process table names any, in 16 bytes at most.
+    const CTL_KERN: c_int = 1;
+    const KERN_PROC: c_int = 14;
+    const KERN_PROC_PID: c_int = 1;
+    /// `sizeof(struct kinfo_proc)`, and where `kp_proc.p_comm` sits in it.
+    const KINFO_PROC: usize = 648;
+    const P_COMM: usize = 243;
+    let mut mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid];
+    let mut info = [0u8; KINFO_PROC];
+    let mut len = info.len();
+    // SAFETY: `info` is writable for `len` bytes.
+    let failed = unsafe {
+        sysctl(
+            mib.as_mut_ptr(),
+            4,
+            info.as_mut_ptr().cast(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    } != 0;
+    if failed || len != KINFO_PROC {
+        return None;
+    }
+    let comm = &info[P_COMM..P_COMM + 17];
+    let name = &comm[..comm.iter().position(|&b| b == 0).unwrap_or(comm.len())];
+    (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
 }
 
 #[cfg(target_os = "linux")]
@@ -369,6 +407,13 @@ mod tests {
             ("sleep", &["sleep".to_owned(), "5".to_owned()][..])
         );
         pty.kill().unwrap();
+    }
+
+    /// Another user's process, as sudo is: launchd runs as root.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn root_processes_are_named() {
+        assert_eq!(process_name(1).as_deref(), Some("launchd"));
     }
 
     #[test]
