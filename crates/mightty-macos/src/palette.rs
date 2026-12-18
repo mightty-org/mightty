@@ -1,7 +1,8 @@
 //! The command palette (⌘⇧P): a panel at the top of the pane
 //! listing actions with their keys, filtered as the field is typed in; the
 //! arrows move the selection, Return runs it, Escape closes. What runs is
-//! up to `app`; this is the list and its AppKit side.
+//! up to `app`; this is the list and its AppKit side. Saved passwords
+//! (⌘⌥P) are picked from the same panel.
 
 use crate::bindings::{ALT, Action, Bindings, CMD, CTRL, Key, Named, SHIFT, Trigger};
 use crate::ffi::*;
@@ -48,6 +49,7 @@ fn fixed() -> Vec<(&'static str, Action)> {
         ("Cut", Cut),
         ("Copy", Copy),
         ("Paste", Paste),
+        ("Insert Password…", InsertPassword),
         ("Find…", StartSearch),
         ("Clear Screen", ClearScreen),
         ("Next Pane", GotoSplitStep(1)),
@@ -89,11 +91,21 @@ fn fixed() -> Vec<(&'static str, Action)> {
     ]
 }
 
-/// One line of the palette: its title, the keys bound to it, what it does.
+/// What a line of the palette does when chosen.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pick {
+    Run(Action),
+    /// Types the password saved under this name.
+    Password(String),
+    AddPassword,
+}
+
+/// One line of the palette: its title, the keys bound to it (or a note),
+/// what it does.
 pub struct Entry {
     title: String,
     keys: String,
-    pub action: Action,
+    pub pick: Pick,
 }
 
 /// The commands with the first key `bindings` gives each.
@@ -106,9 +118,25 @@ pub fn entries(bindings: &Bindings) -> Vec<Entry> {
                 .trigger_for(&action)
                 .map(symbols)
                 .unwrap_or_default(),
-            action,
+            pick: Pick::Run(action),
         })
         .collect()
+}
+
+/// The saved passwords, in the order given, each with whether it was last
+/// typed at this prompt, then a line to save another.
+pub fn passwords(saved: &[(String, bool)]) -> Vec<Entry> {
+    let saved = saved.iter().map(|(name, here)| Entry {
+        title: name.clone(),
+        keys: if *here { "Used here before" } else { "" }.to_owned(),
+        pick: Pick::Password(name.clone()),
+    });
+    let add = Entry {
+        title: "Add Password…".to_owned(),
+        keys: String::new(),
+        pick: Pick::AddPassword,
+    };
+    saved.chain(std::iter::once(add)).collect()
 }
 
 /// A trigger as menus show it: `⌃⌥⇧⌘P`.
@@ -204,8 +232,15 @@ pub struct Palette {
 
 impl Palette {
     /// Adds the palette to `container`, at the top. `target` is the field's
-    /// delegate; `dark` picks a dark panel for a dark theme.
-    pub unsafe fn open(container: Id, target: Id, dark: bool, entries: Vec<Entry>) -> Self {
+    /// delegate; `dark` picks a dark panel for a dark theme; `placeholder`
+    /// shows in the empty field.
+    pub unsafe fn open(
+        container: Id,
+        target: Id,
+        dark: bool,
+        entries: Vec<Entry>,
+        placeholder: &str,
+    ) -> Self {
         unsafe {
             let panel: Id = msg!(
                 msg!(class(c"NSVisualEffectView"), c"alloc"),
@@ -236,7 +271,7 @@ impl Palette {
                 c"initWithFrame:",
                 rect(0.0, 0.0, WIDTH, FIELD_HEIGHT)
             );
-            call!(field, c"setPlaceholderString:", nsstring("Run a command…"));
+            call!(field, c"setPlaceholderString:", nsstring(placeholder));
             call!(field, c"setBezeled:", NO);
             call!(field, c"setDrawsBackground:", NO);
             call!(field, c"setFocusRingType:", 1usize); // none: the panel frames it
@@ -284,6 +319,16 @@ impl Palette {
             };
             let rows = (0..ROWS).map(|_| (label(0), label(2))).collect(); // left, right
 
+            // A click on a row chooses it, as Return does.
+            let click: Id = msg!(
+                msg!(class(c"NSClickGestureRecognizer"), c"alloc"),
+                c"initWithTarget:action:",
+                target,
+                sel(c"paletteClicked:")
+            );
+            call!(panel, c"addGestureRecognizer:", click);
+            call!(click, c"release");
+
             call!(container, c"addSubview:", panel);
             let mut palette = Self {
                 panel,
@@ -319,11 +364,30 @@ impl Palette {
         }
     }
 
-    /// The selected entry's action.
-    pub fn chosen(&self) -> Option<Action> {
+    /// Selects the row under the click `recognizer` saw, returning
+    /// whether there was one.
+    pub fn select_clicked(&mut self, recognizer: Id) -> bool {
+        // SAFETY: main thread; documented signatures.
+        let (point, height) = unsafe {
+            let point: CGPoint = msg!(recognizer, c"locationInView:", self.panel);
+            (point, send_rect(self.panel, c"bounds").size.height)
+        };
+        let rows_top = height - PAD - FIELD_HEIGHT - PAD;
+        let from_top = rows_top - point.y;
+        let shown = self.matches.len().min(ROWS);
+        if from_top < 0.0 || from_top >= shown as f64 * ROW_HEIGHT {
+            return false;
+        }
+        self.selected = (from_top / ROW_HEIGHT) as usize;
+        self.show();
+        true
+    }
+
+    /// What the selected entry does.
+    pub fn chosen(&self) -> Option<Pick> {
         self.matches
             .get(self.selected)
-            .map(|&i| self.entries[i].action.clone())
+            .map(|&i| self.entries[i].pick.clone())
     }
 
     /// Lays the panel out for the matches, centred at the top of its container.
@@ -471,7 +535,26 @@ mod tests {
         assert_eq!(keys("ctrl+alt+page_up"), "⌃⌥⇞");
         assert_eq!(keys("cmd+f5"), "⌘F5");
         let entries = entries(&Bindings::default());
-        let new_tab = entries.iter().find(|e| e.action == Action::NewTab).unwrap();
+        let new_tab = entries
+            .iter()
+            .find(|e| e.pick == Pick::Run(Action::NewTab))
+            .unwrap();
         assert_eq!(new_tab.keys, "⌘T");
+    }
+
+    #[test]
+    fn password_lines() {
+        let entries = passwords(&[("laptop".into(), true), ("db01".into(), false)]);
+        let picks: Vec<&Pick> = entries.iter().map(|e| &e.pick).collect();
+        assert_eq!(
+            picks,
+            [
+                &Pick::Password("laptop".into()),
+                &Pick::Password("db01".into()),
+                &Pick::AddPassword
+            ]
+        );
+        assert_eq!(entries[0].keys, "Used here before");
+        assert_eq!(entries[1].keys, "");
     }
 }

@@ -177,7 +177,8 @@ fn section(name: &str) -> &'static str {
             || n.starts_with("notify-")
             || n == "password-mask"
             || n == "macos-auto-secure-input"
-            || n == "macos-applescript" =>
+            || n == "macos-applescript"
+            || n == "macos-passwords" =>
         {
             "Behaviour"
         }

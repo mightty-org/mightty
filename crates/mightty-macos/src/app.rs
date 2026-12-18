@@ -32,6 +32,7 @@ use crate::ffi::*;
 use crate::findbar::FindBar;
 use crate::hotkey;
 use crate::install;
+use crate::keychain;
 use crate::keyhud::KeyHud;
 use crate::keys::{self, Key, KeyAction, Mods, MouseAction};
 use crate::latency;
@@ -39,7 +40,7 @@ use crate::launch::{self, Opened};
 use crate::linkhint::{self, LinkHint};
 use crate::notify;
 use crate::open;
-use crate::palette::{self, Palette};
+use crate::palette::{self, Palette, Pick};
 use crate::renderer::{self, Highlights, HoveredLink, Renderer, Snapshot};
 use crate::scripting;
 use crate::scrollbar::{self, Scrollbar};
@@ -232,6 +233,9 @@ struct Surface {
     /// The press under way gave this pane the keys: the click only focuses
     /// it, and `cursor-click-to-move` leaves the cursor alone.
     clicked_to_focus: bool,
+    /// The press under way only closed the palette: its drags and release
+    /// go nowhere either.
+    swallowing_click: bool,
     /// While dragging past the top (> 0) or bottom edge: lines to scroll
     /// per `AUTOSCROLL_INTERVAL`.
     autoscroll: isize,
@@ -1891,6 +1895,7 @@ impl App {
                 dragging: false,
                 middle_reported: false,
                 focus_click: false,
+                swallowing_click: false,
                 clicked_to_focus: false,
                 autoscroll: 0,
                 next_frame: Instant::now(),
@@ -3847,6 +3852,13 @@ enum Asking {
     /// A newer version unpacked and verified: restart into it now, or
     /// leave it for when Mightty quits.
     Staged,
+    /// Add Password…, from a pane's password picker: the fields the name
+    /// and the password are typed in (both retained).
+    AddPassword(PaneId, Id, Id),
+    /// Deleting a saved password, by name, from a pane's picker.
+    DeletePassword(PaneId, String),
+    /// Something to read; OK only closes it.
+    Notice,
 }
 
 thread_local! {
@@ -3905,7 +3917,7 @@ fn forget(asking: Asking) {
     unsafe {
         match asking {
             Asking::Title(_, field) => call!(field, c"release"),
-            Asking::TabColor(_, field, well) => {
+            Asking::TabColor(_, field, well) | Asking::AddPassword(_, field, well) => {
                 call!(field, c"release");
                 call!(well, c"release");
             }
@@ -4036,7 +4048,60 @@ fn answer(window: Id, asking: Asking, response: isize) {
                 with_app(|app| app.add_tab_color(id, name.trim(), rgb));
             }
         }
+        Asking::AddPassword(id, name_field, secret_field) => {
+            // SAFETY: main thread; both were retained when the sheet opened.
+            let (name, mut secret) = unsafe {
+                let name = string_from_ns(msg!(name_field, c"stringValue"));
+                let secret = string_from_ns(msg!(secret_field, c"stringValue")).into_bytes();
+                call!(secret_field, c"setStringValue:", nsstring(""));
+                call!(name_field, c"release");
+                call!(secret_field, c"release");
+                (name, secret)
+            };
+            let name = name.trim();
+            if response == ALERT_FIRST_BUTTON {
+                let view = view_of(id);
+                if name.is_empty() || secret.is_empty() {
+                    // SAFETY: plain AppKit call.
+                    unsafe { NSBeep() };
+                } else if let Err(e) = keychain::add(name, &secret) {
+                    let (message, info) = if e.is_duplicate() {
+                        (
+                            format!("A password named “{name}” is already saved"),
+                            "To change it, delete it first: select it in the list and press ⌘⌫."
+                                .to_owned(),
+                        )
+                    } else {
+                        ("The password couldn't be saved".to_owned(), e.to_string())
+                    };
+                    if let Some(view) = view {
+                        notice(view, &message, &info);
+                    }
+                } else {
+                    // Back to the list, to type it or carry on.
+                    run_on_main_with(id as usize, reopen_passwords);
+                }
+            }
+            keychain::wipe(&mut secret);
+        }
+        Asking::DeletePassword(id, name) if response == ALERT_FIRST_BUTTON => {
+            let view = view_of(id);
+            match keychain::delete(&name) {
+                Err(e) => drop(
+                    view.map(|v| notice(v, "The password couldn't be deleted", &e.to_string())),
+                ),
+                Ok(()) => run_on_main_with(id as usize, reopen_passwords),
+            }
+        }
         _ => {}
+    }
+}
+
+/// Opens the password picker again over pane `id`, once the sheet that
+/// closed it is gone.
+extern "C" fn reopen_passwords(id: *mut c_void) {
+    if let Some(view) = view_of(id as PaneId) {
+        insert_password(view);
     }
 }
 
@@ -4670,6 +4735,242 @@ fn ask_title(window: Id, id: PaneId, current: &str) {
             call!(sheet, c"makeFirstResponder:", field);
             call!(field, c"selectText:", NIL);
         }
+    }
+}
+
+/// Shows `message` on a sheet over the window of `view`, with OK. Once
+/// the run loop comes round, so a sheet closing as this is called has gone.
+fn notice(view: Id, message: &str, info: &str) {
+    extern "C" fn show(_: *mut c_void) {
+        for (id, message, info) in NOTICES.take() {
+            let Some(view) = view_of(id) else { continue };
+            let Some(window) = with_surface(view, |s| s.window) else {
+                continue;
+            };
+            // SAFETY: main thread; documented signatures.
+            unsafe {
+                let alert: Id = msg!(new_object(c"NSAlert"), c"autorelease");
+                call!(alert, c"setMessageText:", nsstring(&message));
+                call!(alert, c"setInformativeText:", nsstring(&info));
+                ask(window, alert, Asking::Notice);
+            }
+        }
+    }
+    let Some(id) = with_surface(view, |s| s.pane.id) else {
+        return;
+    };
+    NOTICES.with_borrow_mut(|n| n.push((id, message.to_owned(), info.to_owned())));
+    run_on_main(show);
+}
+
+thread_local! {
+    /// Notices waiting to be shown, by pane.
+    static NOTICES: RefCell<Vec<(PaneId, String, String)>> = const { RefCell::new(Vec::new()) };
+    /// The saved password waiting for the user to confirm it's them, by
+    /// name, and the pane to type it in.
+    static TYPING: RefCell<Option<(PaneId, String)>> = const { RefCell::new(None) };
+    /// Whether the user has confirmed it's them since Mightty started:
+    /// asked once a run, not at every password.
+    static CONFIRMED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// insert_password (⌘⌥P): the saved passwords, in the palette's panel,
+/// to type one at the pane's password prompt. Away from a prompt the list
+/// is only for adding and deleting them.
+fn insert_password(view: Id) {
+    let Some(on) = with_app(|app| app.config.passwords) else {
+        return;
+    };
+    if !on {
+        return notice(
+            view,
+            "Saved passwords are turned off",
+            "Turn on macos-passwords in Settings to use them.",
+        );
+    }
+    let saved = match keychain::list() {
+        Ok(saved) => saved,
+        Err(e) => return notice(view, "Saved passwords couldn't be read", &e.to_string()),
+    };
+    with_surface(view, |s| {
+        if s.palette.is_some() {
+            return s.close_palette();
+        }
+        let at_prompt = s.pane.hides_input();
+        let prompt = if at_prompt {
+            s.prompt_line()
+        } else {
+            String::new()
+        };
+        let mut saved = saved;
+        keychain::order(&mut saved, &prompt);
+        let rows: Vec<(String, bool)> = saved
+            .into_iter()
+            .map(|x| {
+                let here = !prompt.is_empty() && x.prompt.trim() == prompt;
+                (x.name, here)
+            })
+            .collect();
+        // Naming the program asking makes a prompt faked by another plain.
+        let placeholder = match s.pane.foreground_name() {
+            _ if !at_prompt => "No password prompt in this pane".to_owned(),
+            Some(program) => format!("A saved password for {program}…"),
+            None => "A saved password…".to_owned(),
+        };
+        s.open_palette(palette::passwords(&rows), &placeholder);
+    });
+}
+
+/// Types the password saved as `name` at the pane's prompt, once the user
+/// confirms it's them.
+fn type_password(view: Id, name: String) {
+    let Some((id, at_prompt)) = with_surface(view, |s| (s.pane.id, s.pane.hides_input())) else {
+        return;
+    };
+    if !at_prompt {
+        return notice(
+            view,
+            "No password prompt in this pane",
+            "Saved passwords are typed only where a program on this Mac is asking for one with what \
+             you type hidden, such as sudo.",
+        );
+    }
+    let reason = format!("type the saved password “{name}”");
+    if TYPING.with_borrow(Option::is_some) {
+        // SAFETY: plain AppKit call.
+        return unsafe { NSBeep() };
+    }
+    TYPING.set(Some((id, name)));
+    if CONFIRMED.get() {
+        return password_confirmed(true);
+    }
+    if !keychain::confirm(&reason, password_confirmed) {
+        TYPING.set(None);
+        // SAFETY: plain AppKit call.
+        unsafe { NSBeep() };
+    }
+}
+
+/// The user confirmed it's them, or didn't: types the password waiting,
+/// if its pane is still at a password prompt.
+fn password_confirmed(confirmed: bool) {
+    let Some((id, name)) = TYPING.take() else {
+        return;
+    };
+    if !confirmed {
+        return;
+    }
+    CONFIRMED.set(true);
+    let Some(view) = view_of(id) else {
+        return;
+    };
+    let gone = || {
+        notice(
+            view,
+            "Nothing was typed",
+            "The pane is no longer at a password prompt.",
+        )
+    };
+    // The program may have read its password, or quit, meanwhile.
+    if with_surface(view, |s| s.pane.hides_input()) != Some(true) {
+        return gone();
+    }
+    // Outside the app's state: macOS may ask whether to allow it first.
+    let secret = match keychain::secret(&name) {
+        Ok(secret) => secret,
+        Err(e) => return notice(view, "The password couldn't be read", &e.to_string()),
+    };
+    let typed = with_surface(view, |s| {
+        // And again, as that may have taken a while.
+        s.pane.hides_input().then(|| {
+            let prompt = s.prompt_line();
+            s.write(secret.bytes());
+            s.write(b"\r");
+            prompt
+        })
+    });
+    drop(secret);
+    match typed.flatten() {
+        // Only to list it first here; typing doesn't depend on it.
+        Some(prompt) if !prompt.is_empty() => drop(keychain::remember(&name, &prompt)),
+        Some(_) => {}
+        None => gone(),
+    }
+}
+
+/// Add Password…: asks for a name and the password, on a sheet.
+fn ask_new_password(view: Id) {
+    let Some((window, id)) = with_surface(view, |s| (s.window, s.pane.id)) else {
+        return;
+    };
+    // SAFETY: main thread; documented signatures.
+    unsafe {
+        let alert: Id = msg!(new_object(c"NSAlert"), c"autorelease");
+        call!(alert, c"setMessageText:", nsstring("Add Password"));
+        call!(
+            alert,
+            c"setInformativeText:",
+            nsstring(
+                "Saved in your login keychain. Mightty types it at a password prompt; the first time \
+                 after Mightty starts, you confirm with Touch ID or your login password."
+            )
+        );
+        let _: Id = msg!(alert, c"addButtonWithTitle:", nsstring("Save"));
+        let _: Id = msg!(alert, c"addButtonWithTitle:", nsstring("Cancel"));
+        let frame = |y: f64, height: f64| CGRect {
+            origin: CGPoint { x: 0.0, y },
+            size: CGSize {
+                width: 300.0,
+                height,
+            },
+        };
+        let field = |cls: &CStr, y: f64, placeholder: &str| -> Id {
+            let field: Id = msg!(
+                msg!(class(cls), c"alloc"),
+                c"initWithFrame:",
+                frame(y, 24.0)
+            );
+            call!(field, c"setPlaceholderString:", nsstring(placeholder));
+            field
+        };
+        let name = field(c"NSTextField", 32.0, "Name, such as sudo on this Mac");
+        let secret = field(c"NSSecureTextField", 0.0, "Password");
+        call!(name, c"setNextKeyView:", secret);
+        let both: Id = msg!(
+            msg!(class(c"NSView"), c"alloc"),
+            c"initWithFrame:",
+            frame(0.0, 56.0)
+        );
+        call!(both, c"addSubview:", name);
+        call!(both, c"addSubview:", secret);
+        call!(alert, c"setAccessoryView:", both);
+        call!(both, c"release");
+        if ask(window, alert, Asking::AddPassword(id, name, secret)) {
+            let sheet: Id = msg!(alert, c"window");
+            call!(sheet, c"makeFirstResponder:", name);
+        }
+    }
+}
+
+/// Asks before deleting the password saved as `name`.
+fn ask_delete_password(view: Id, name: String) {
+    let Some((window, id)) = with_surface(view, |s| (s.window, s.pane.id)) else {
+        return;
+    };
+    // SAFETY: main thread; documented signatures.
+    unsafe {
+        let alert: Id = msg!(new_object(c"NSAlert"), c"autorelease");
+        let message = format!("Delete the saved password “{name}”?");
+        call!(alert, c"setMessageText:", nsstring(&message));
+        call!(
+            alert,
+            c"setInformativeText:",
+            nsstring("It's removed from your login keychain. This can't be undone.")
+        );
+        let delete: Id = msg!(alert, c"addButtonWithTitle:", nsstring("Delete"));
+        call!(delete, c"setHasDestructiveAction:", YES);
+        let _: Id = msg!(alert, c"addButtonWithTitle:", nsstring("Cancel"));
+        ask(window, alert, Asking::DeletePassword(id, name));
     }
 }
 
@@ -6143,12 +6444,30 @@ impl Surface {
         if self.palette.is_some() {
             return self.close_palette();
         }
+        self.open_palette(entries, "Run a command…");
+    }
+
+    /// Opens the palette's panel listing `entries`.
+    fn open_palette(&mut self, entries: Vec<palette::Entry>, placeholder: &str) {
         // SAFETY: main thread; documented signatures.
         unsafe {
-            let palette = Palette::open(self.container, self.view, self.dark(), entries);
+            let palette =
+                Palette::open(self.container, self.view, self.dark(), entries, placeholder);
             call!(self.window, c"makeFirstResponder:", palette.field);
             self.palette = Some(palette);
         }
+    }
+
+    /// The text before the cursor on its row: a password prompt's, when
+    /// the program is reading one.
+    fn prompt_line(&self) -> String {
+        let term = self.pane.term.lock().unwrap();
+        let (row, col) = term.cursor();
+        if col == 0 {
+            return String::new();
+        }
+        let line = term.lines_scrolled() + row as u64;
+        keychain::prompt_text(&term.text_range((line, 0), (line, col - 1)))
     }
 
     /// Shows the background drawn behind a translucent pane too, when a
@@ -7129,6 +7448,18 @@ unsafe fn register_view_class() -> Id {
         YES
     }
 
+    /// A click in the palette: on a row, runs it.
+    extern "C" fn palette_clicked(view: Id, _: Sel, recognizer: Id) {
+        let hit = with_surface(view, |w| {
+            w.palette
+                .as_mut()
+                .is_some_and(|p| p.select_clicked(recognizer))
+        });
+        if hit == Some(true) {
+            palette_command(view, sel(c"insertNewline:"));
+        }
+    }
+
     /// Keys in the palette: the arrows move the selection, Return runs
     /// it, Escape closes.
     fn palette_command(view: Id, command: Sel) -> Bool {
@@ -7144,10 +7475,20 @@ unsafe fn register_view_class() -> Id {
             .flatten();
             match chosen {
                 // Once closed, so the action finds the pane as it was.
-                Some(action) => perform(view, &action),
+                Some(Pick::Run(action)) => perform(view, &action),
+                Some(Pick::Password(name)) => type_password(view, name),
+                Some(Pick::AddPassword) => ask_new_password(view),
                 // SAFETY: plain AppKit call.
                 None => unsafe { NSBeep() },
             }
+        } else if command == sel(c"deleteToBeginningOfLine:") {
+            // ⌘⌫ on a saved password deletes it; elsewhere it edits the field.
+            let chosen = with_surface(view, |w| w.palette.as_ref().and_then(Palette::chosen));
+            let Some(Some(Pick::Password(name))) = chosen else {
+                return NO;
+            };
+            with_surface(view, Surface::close_palette);
+            ask_delete_password(view, name);
         } else if command == sel(c"cancelOperation:") {
             with_surface(view, Surface::close_palette);
         } else {
@@ -7363,6 +7704,15 @@ unsafe fn register_view_class() -> Id {
         }
     }
     extern "C" fn mouse_down(view: Id, _: Sel, event: Id) {
+        // A click outside the palette closes it, and does nothing else.
+        let closed = with_surface(view, |w| {
+            w.swallowing_click = w.palette.is_some();
+            w.close_palette();
+            w.swallowing_click
+        });
+        if closed == Some(true) {
+            return;
+        }
         with_surface(view, |w| w.clicked_to_focus = mem::take(&mut w.focus_click));
         // Without a title bar, the top padding moves the window.
         if BEHAVIOUR.get().titlebar == Titlebar::Hidden
@@ -7436,11 +7786,17 @@ unsafe fn register_view_class() -> Id {
         if PANE_DRAG.with_borrow(Option::is_some) {
             return drag_pane();
         }
+        if with_surface(view, |w| w.swallowing_click) == Some(true) {
+            return;
+        }
         mouse_event(view, event, MouseAction::Motion);
     }
     extern "C" fn mouse_up(view: Id, _: Sel, event: Id) {
         if PANE_DRAG.with_borrow(Option::is_some) {
             return drop_pane();
+        }
+        if with_surface(view, |w| mem::take(&mut w.swallowing_click)) == Some(true) {
+            return;
         }
         mouse_event(view, event, MouseAction::Release);
     }
@@ -7578,6 +7934,7 @@ unsafe fn register_view_class() -> Id {
                 (c"restartPane:", action(restart_pane), c"v@:@"),
                 (c"closeExitedPane:", action(close_exited_pane), c"v@:@"),
                 (c"controlTextDidChange:", action(search_changed), c"v@:@"),
+                (c"paletteClicked:", action(palette_clicked), c"v@:@"),
                 (
                     c"control:textView:doCommandBySelector:",
                     search_command as *const c_void,
@@ -8287,6 +8644,7 @@ fn perform(view: Id, action: &Action) {
         Action::CheckForUpdates => update::check(true, on_update_checked),
         Action::ReloadConfig => drop(with_app(App::reload_config)),
         Action::ToggleSecureInput => drop(with_app(App::toggle_secure_input)),
+        Action::InsertPassword => insert_password(view),
         Action::MakeDefaultTerminal => launch::make_default(made_default),
         Action::ToggleQuickTerminal => drop(with_app(App::toggle_quick_terminal)),
         Action::Undo => drop(with_app(|app| app.reopen_closed(true))),
@@ -8509,6 +8867,7 @@ unsafe fn install_menu(ns_app: Id, bindings: &Bindings) {
         add_item(edit_menu, "Cut", c"cut:", Action::Cut);
         add_item(edit_menu, "Copy", c"copy:", Action::Copy);
         add_item(edit_menu, "Paste", c"paste:", Action::Paste);
+        add_action(edit_menu, "Insert Password…", Action::InsertPassword);
         add_action(edit_menu, "Clear Screen", Action::ClearScreen);
         separator(edit_menu);
         add_item(edit_menu, "Find…", c"performFind:", Action::StartSearch);
