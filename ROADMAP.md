@@ -10,11 +10,8 @@ now: the next items come from Later.
 
 ## Later
 
-Larger features, or ones fewer people need.
-
-**Terminal**
-
-- Unicode 18 character widths.
+Larger features, or ones fewer people need. Nothing is waiting here
+now: the next items come from Not planned yet.
 
 ## Not planned yet
 
