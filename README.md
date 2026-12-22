@@ -37,7 +37,7 @@ agents and scripts can drive it through MCP and a control socket.
 - **Scriptable.** Everything the app can do to a pane is available over a
   JSON-RPC control socket and from `mightty ctl`.
 - **Modern terminal protocols.** Kitty graphics and keyboard protocols,
-  Unicode 17 with grapheme clusters, styled underlines, hyperlinks, and
+  Unicode 18 with grapheme clusters, styled underlines, hyperlinks, and
   shell integration for zsh, bash and fish with no dotfile changes.
 - **Settings you can browse.** A settings screen in a terminal tab with
   completion and live previews, backed by a plain config file.
