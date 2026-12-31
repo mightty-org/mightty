@@ -737,6 +737,16 @@ impl Session {
                 wanted.insert(id, (cols, rows));
             }
         }
+        // Each pane is a terminal and a thread: a session can't ask for
+        // any number, or any size in all. Panes past that aren't shown,
+        // and those already made end, so what's kept stays within it.
+        let mut cells = 0;
+        let mut count = 0;
+        wanted.retain(|_, &mut (cols, rows)| {
+            cells += usize::from(cols) * usize::from(rows);
+            count += 1;
+            cells <= MAX_CELLS && count <= MAX_PANES
+        });
         let gone: Vec<u32> = state
             .panes
             .keys()
@@ -749,14 +759,7 @@ impl Session {
                 end(&mux, &pane);
             }
         }
-        // Each pane is a terminal and a thread: a session can't ask for
-        // any number, or any size in all.
-        let mut cells = 0;
         for (&id, &(cols, rows)) in &wanted {
-            cells += usize::from(cols) * usize::from(rows);
-            if cells > MAX_CELLS {
-                break;
-            }
             if let Some(pane) = state.panes.get(&id) {
                 let mut term = pane.term.lock().unwrap();
                 if (term.cols(), term.rows()) != (cols.into(), rows.into()) {
@@ -766,9 +769,6 @@ impl Session {
                     drop(term);
                     let _ = pane.write(&replies);
                 }
-                continue;
-            }
-            if state.panes.len() >= MAX_PANES {
                 continue;
             }
             let pane = self.add_pane(&mux, id, cols, rows);
