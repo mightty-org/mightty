@@ -178,7 +178,8 @@ fn section(name: &str) -> &'static str {
             || n == "password-mask"
             || n == "macos-auto-secure-input"
             || n == "macos-applescript"
-            || n == "macos-passwords" =>
+            || n == "macos-passwords"
+            || n == "tmux-integration" =>
         {
             "Behaviour"
         }

@@ -9,6 +9,7 @@ mod rpc;
 mod shell;
 mod socket;
 mod status;
+pub mod tmux;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -24,7 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mightty_json::Value;
-use mightty_pty::{Pty, WindowSize};
+use mightty_pty::{Foreground, Pty, WindowSize};
 use mightty_term::{CommandEvent, NotificationRequest, Term, TermOptions};
 
 pub use events::{EVENTS, Events};
@@ -50,6 +51,9 @@ pub trait Host: Send + Sync {
     /// Its program asked to show or close desktop notifications (see
     /// [`Pane::take_notification_requests`]).
     fn pane_notifications(&self, _id: PaneId) {}
+    /// The tmux session in control mode in pane `gateway` started,
+    /// changed its windows or layouts, or ended (see [`Mux::tmux`]).
+    fn tmux_changed(&self, _gateway: PaneId) {}
     /// Shows the pane, where `placement` says. Returns false if the host has no UI.
     fn show_pane(&self, _id: PaneId, _placement: Placement) -> bool {
         false
@@ -152,7 +156,13 @@ pub struct Pane {
     input: Sender<Vec<u8>>,
     /// Bytes in `input` not yet written.
     queued: Arc<AtomicUsize>,
-    pty: Mutex<Pty>,
+    /// The process's terminal; `None` for a pane of a tmux session (see
+    /// `remote`).
+    pty: Option<Mutex<Pty>>,
+    /// The tmux pane it shows, for a pane of a tmux session.
+    remote: Option<tmux::Remote>,
+    /// The tmux session in control mode here, while there is one.
+    tmux: Mutex<Option<Arc<tmux::Session>>>,
     /// `Some(exit code)` once the process is gone; the code is `None` if a signal killed it.
     exit: Mutex<Option<Option<i32>>>,
     visible: AtomicBool,
@@ -262,10 +272,14 @@ impl Pane {
         if (term.cols(), term.rows()) == (cols.into(), rows.into()) {
             term.report_size();
         }
+        // A tmux pane's size is tmux's to give (see `tmux::Session::resize`).
+        let Some(pty) = &self.pty else {
+            return;
+        };
         term.resize(cols.into(), rows.into());
         let replies = term.take_responses();
         drop(term);
-        let _ = self.pty.lock().unwrap().resize(WindowSize {
+        let _ = pty.lock().unwrap().resize(WindowSize {
             cols,
             rows,
             pixel_width,
@@ -279,19 +293,41 @@ impl Pane {
 
     /// Whether the program is reading a password: a whole line, not echoed.
     pub fn hides_input(&self) -> bool {
-        self.pty.lock().unwrap().hides_input()
+        self.pty
+            .as_ref()
+            .is_some_and(|p| p.lock().unwrap().hides_input())
     }
 
     /// The terminal's foreground process group, to tell whether the
     /// program in front has changed.
     pub fn foreground_group(&self) -> Option<i32> {
-        self.pty.lock().unwrap().foreground_group()
+        self.pty.as_ref()?.lock().unwrap().foreground_group()
     }
 
     /// The name of the program in the terminal's foreground, as it
     /// describes itself.
     pub fn foreground_name(&self) -> Option<String> {
-        self.pty.lock().unwrap().foreground().map(|f| f.name)
+        self.foreground().map(|f| f.name)
+    }
+
+    /// What runs in front: in its terminal, or what tmux says runs in its tmux pane.
+    fn foreground(&self) -> Option<Foreground> {
+        match (&self.pty, &self.remote) {
+            (Some(pty), _) => pty.lock().unwrap().foreground(),
+            (None, Some(remote)) => remote.foreground(),
+            (None, None) => None,
+        }
+    }
+
+    /// For a pane of a tmux session: the pane in control mode, and the tmux pane's number.
+    pub fn tmux_pane(&self) -> Option<(PaneId, u32)> {
+        let remote = self.remote.as_ref()?;
+        Some((remote.gateway(), remote.id))
+    }
+
+    /// The tmux session in control mode in this pane, if there is one.
+    pub fn tmux(&self) -> Option<Arc<tmux::Session>> {
+        self.tmux.lock().unwrap().clone()
     }
 
     /// `None` while running; `Some(code)` after exit, where `code` is `None` for a signal.
@@ -375,12 +411,16 @@ impl Pane {
         };
         // Without shell integration, whatever is in the foreground other than the shell.
         let foreground = if running.is_some() || !integrated {
-            self.pty.lock().unwrap().foreground()
+            self.foreground()
         } else {
             None
         };
+        let idle_name = |f: &Foreground| match &self.remote {
+            Some(_) => tmux::is_shell(&f.name),
+            None => f.name == self.command,
+        };
         let busy = running.is_some()
-            || (!integrated && foreground.as_ref().is_some_and(|f| f.name != self.command));
+            || (!integrated && foreground.as_ref().is_some_and(|f| !idle_name(f)));
         // A pane started with a command line is running that, at first.
         let command = running
             .as_deref()
@@ -441,6 +481,10 @@ pub struct Mux {
     /// For every pane's terminal.
     options: Mutex<TermOptions>,
     events: Arc<Events>,
+    /// Itself, for the tmux sessions its panes start.
+    me: Weak<Mux>,
+    /// Whether `tmux -CC` shows tmux's windows as tabs (see [`tmux`]).
+    tmux_enabled: AtomicBool,
 }
 
 impl Mux {
@@ -449,13 +493,15 @@ impl Mux {
     }
 
     pub fn with_options(host: Arc<dyn Host>, options: TermOptions) -> Arc<Self> {
-        let mux = Arc::new(Self {
+        let mux = Arc::new_cyclic(|me| Self {
             panes: Mutex::default(),
             next_id: AtomicU64::new(1),
             host,
             socket: OnceLock::new(),
             options: Mutex::new(options),
             events: Arc::default(),
+            me: me.clone(),
+            tmux_enabled: AtomicBool::new(true),
         });
         spawn_monitor(Arc::downgrade(&mux));
         mux
@@ -474,6 +520,17 @@ impl Mux {
             term.set_options(&options);
             let _ = pane.write(&term.take_responses());
         }
+    }
+
+    /// Whether `tmux -CC` in a pane shows tmux's windows as tabs; if not,
+    /// its protocol shows as text.
+    pub fn set_tmux_enabled(&self, enabled: bool) {
+        self.tmux_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// The tmux session in control mode in pane `gateway`, if there is one.
+    pub fn tmux(&self, gateway: PaneId) -> Option<Arc<tmux::Session>> {
+        self.pane(gateway)?.tmux()
     }
 
     /// Panes needing the user, the longest waiting first.
@@ -561,7 +618,9 @@ impl Mux {
             options: opts.clone(),
             input,
             queued,
-            pty: Mutex::new(pty),
+            pty: Some(Mutex::new(pty)),
+            remote: None,
+            tmux: Mutex::new(None),
             exit: Mutex::new(None),
             visible: AtomicBool::new(false),
             changed: (Mutex::new(0), Condvar::new()),
@@ -580,7 +639,7 @@ impl Mux {
                 ("command", pane.command.as_str().into()),
             ])
         });
-        spawn_reader(pane.clone(), reader, self.host.clone());
+        spawn_reader(pane.clone(), reader, self.me.clone(), self.host.clone());
         if opts.visible {
             pane.set_visible(self.host.show_pane(id, opts.placement));
         }
@@ -631,15 +690,17 @@ impl Mux {
         let Some(pane) = self.panes.lock().unwrap().remove(&id) else {
             return false;
         };
-        if pane.is_alive() {
-            let _ = pane.pty.lock().unwrap().hangup();
+        if let Some(remote) = &pane.remote {
+            remote.close();
+        } else if let Some(pty) = pane.pty.as_ref().filter(|_| pane.is_alive()) {
+            let _ = pty.lock().unwrap().hangup();
             let pane = pane.clone();
             let _ = thread::Builder::new()
                 .name("pane-hangup".into())
                 .spawn(move || {
                     thread::sleep(HANGUP_GRACE);
-                    if pane.is_alive() {
-                        let _ = pane.pty.lock().unwrap().kill();
+                    if let Some(pty) = pane.pty.as_ref().filter(|_| pane.is_alive()) {
+                        let _ = pty.lock().unwrap().kill();
                     }
                 });
         }
@@ -727,13 +788,13 @@ const MAX_NOTIFICATION_REQUESTS: usize = 32;
 /// read, and the writer refills the kernel buffer while we parse, so a
 /// separate parser thread only adds hand-off cost (measured with
 /// `examples/pipeline.rs`); keeping the parser fast is what matters.
-fn spawn_reader(pane: Arc<Pane>, mut reader: File, host: Arc<dyn Host>) {
+fn spawn_reader(pane: Arc<Pane>, mut reader: File, mux: Weak<Mux>, host: Arc<dyn Host>) {
     thread::Builder::new()
         .name(format!("pane-{}", pane.id))
         .spawn(move || {
             let mut buf = vec![0; 64 * 1024];
             let mut watch = Watch::default();
-            let mut finished;
+            let mut router = tmux::Router::default();
             loop {
                 let n = match reader.read(&mut buf) {
                     Ok(0) => break,
@@ -742,53 +803,20 @@ fn spawn_reader(pane: Arc<Pane>, mut reader: File, host: Arc<dyn Host>) {
                     // EIO once the child side closes (Linux).
                     Err(_) => break,
                 };
-                let (bells, notifications, requests) = {
-                    let mut term = pane.term.lock().unwrap();
-                    term.feed(&buf[..n]);
-                    finished = watch.check(&pane, &mut term);
-                    // Sent with the lock held, so replies reach the program
-                    // in the order they were made, with those other threads
-                    // make (visibility, theme); writing only queues them.
-                    let _ = pane.write(&term.take_responses());
-                    (
-                        term.bells(),
-                        term.take_notifications(),
-                        term.take_notification_requests(),
-                    )
-                };
-                if !requests.is_empty() {
-                    let mut queue = pane.notification_requests.lock().unwrap();
-                    queue.extend(requests);
-                    // Unless the host stopped taking them: the newest.
-                    let over = queue.len().saturating_sub(MAX_NOTIFICATION_REQUESTS);
-                    queue.drain(..over);
-                    drop(queue);
-                    host.pane_notifications(pane.id);
-                }
-                if let Some(reason) = finished
-                    && pane.request_attention(reason)
-                {
-                    host.pane_status(pane.id);
-                }
-                pane.notify();
-                host.pane_output(pane.id);
-                let focused = pane.focused.load(Ordering::Relaxed);
-                if pane.activity.lock().unwrap().output(
-                    Instant::now(),
-                    bells,
-                    notifications,
-                    focused,
-                ) {
-                    pane.status_changed();
-                    host.pane_status(pane.id);
-                }
+                router.route(&pane, &mux, &host, &buf[..n], &mut |bytes| {
+                    received(&pane, bytes, &mut watch, &*host);
+                });
             }
+            router.closed(&pane, &host);
             // Polled, not waited on with the pty locked: a child can close
             // the terminal and go on running, and typing, resizing and
             // asking what's in the foreground all take the lock.
+            let Some(pty) = &pane.pty else {
+                return;
+            };
             let mut pause = Duration::from_millis(1);
             let status = loop {
-                match pane.pty.lock().unwrap().try_wait() {
+                match pty.lock().unwrap().try_wait() {
                     Ok(None) => {}
                     done => break done.ok().flatten(),
                 }
@@ -809,9 +837,55 @@ fn spawn_reader(pane: Arc<Pane>, mut reader: File, host: Arc<dyn Host>) {
         .expect("failed to spawn pane reader thread");
 }
 
+/// Parses output from a pane's program into its terminal and tells
+/// whoever needs to know.
+pub(crate) fn received(pane: &Pane, bytes: &[u8], watch: &mut Watch, host: &dyn Host) {
+    let (bells, notifications, requests, finished) = {
+        let mut term = pane.term.lock().unwrap();
+        term.feed(bytes);
+        let finished = watch.check(pane, &mut term);
+        // Sent with the lock held, so replies reach the program in the
+        // order they were made, with those other threads make
+        // (visibility, theme); writing only queues them.
+        let _ = pane.write(&term.take_responses());
+        (
+            term.bells(),
+            term.take_notifications(),
+            term.take_notification_requests(),
+            finished,
+        )
+    };
+    if !requests.is_empty() {
+        let mut queue = pane.notification_requests.lock().unwrap();
+        queue.extend(requests);
+        // Unless the host stopped taking them: the newest.
+        let over = queue.len().saturating_sub(MAX_NOTIFICATION_REQUESTS);
+        queue.drain(..over);
+        drop(queue);
+        host.pane_notifications(pane.id);
+    }
+    if let Some(reason) = finished
+        && pane.request_attention(reason)
+    {
+        host.pane_status(pane.id);
+    }
+    pane.notify();
+    host.pane_output(pane.id);
+    let focused = pane.focused.load(Ordering::Relaxed);
+    if pane
+        .activity
+        .lock()
+        .unwrap()
+        .output(Instant::now(), bells, notifications, focused)
+    {
+        pane.status_changed();
+        host.pane_status(pane.id);
+    }
+}
+
 /// What a pane's reader last told subscribers, to tell them what changed.
 #[derive(Default)]
-struct Watch {
+pub(crate) struct Watch {
     title: String,
     cwd: Option<String>,
     command_started: Option<Instant>,
