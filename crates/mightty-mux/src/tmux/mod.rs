@@ -35,8 +35,9 @@ const NOTE: &[u8] =
 /// Lines of a tmux pane's history read when it's first shown.
 const HISTORY: u32 = 10_000;
 
-/// Panes shown of one session, at most.
+/// Panes shown of one session, at most, and cells in all of them.
 const MAX_PANES: usize = 512;
+const MAX_CELLS: usize = 16_000_000;
 
 /// Bytes typed per `send-keys`, so a long paste doesn't make one huge command.
 const KEYS_PER_COMMAND: usize = 256;
@@ -748,7 +749,14 @@ impl Session {
                 end(&mux, &pane);
             }
         }
+        // Each pane is a terminal and a thread: a session can't ask for
+        // any number, or any size in all.
+        let mut cells = 0;
         for (&id, &(cols, rows)) in &wanted {
+            cells += usize::from(cols) * usize::from(rows);
+            if cells > MAX_CELLS {
+                break;
+            }
             if let Some(pane) = state.panes.get(&id) {
                 let mut term = pane.term.lock().unwrap();
                 if (term.cols(), term.rows()) != (cols.into(), rows.into()) {
@@ -760,7 +768,6 @@ impl Session {
                 }
                 continue;
             }
-            // Each pane is a terminal and a thread: a session can't ask for any number.
             if state.panes.len() >= MAX_PANES {
                 continue;
             }

@@ -110,6 +110,11 @@ impl<P: Copy> Layout<P> {
     }
 }
 
+/// What a reply's line takes in memory, its own bookkeeping included.
+fn line_cost(line: &Vec<u8>) -> usize {
+    line.capacity() + std::mem::size_of::<Vec<u8>>()
+}
+
 /// Parses a layout as tmux gives it: `b25d,80x24,0,0{40x24,0,0,1,39x24,41,0,2}`.
 pub fn parse_layout(text: &str) -> Option<Layout> {
     // Past the checksum.
@@ -146,6 +151,10 @@ fn node(at: &mut &[u8], depth: u32, panes: &mut usize) -> Option<Layout> {
     while at.first() == Some(&b',') {
         *at = &at[1..];
         parts.push(node(at, depth + 1, panes)?);
+    }
+    // Parts fit in what they divide.
+    if parts.iter().any(|p| p.cols() > cols || p.rows() > rows) {
+        return None;
     }
     eat(at, close)?;
     Some(Layout::Split {
@@ -432,7 +441,8 @@ impl Stream {
             let closes = |prefix: &[u8]| line.strip_prefix(prefix) == Some(&guard[..]);
             let end = closes(b"%end ");
             if end || closes(b"%error ") {
-                let end = end && !std::mem::take(&mut self.overflowed);
+                let overflowed = std::mem::take(&mut self.overflowed);
+                let end = end && !overflowed;
                 self.reply_bytes = 0;
                 if std::mem::take(&mut self.first) {
                     out.push(Event::Attached {
@@ -446,8 +456,8 @@ impl Stream {
                     });
                 }
                 self.reply = None;
-            } else if self.reply_bytes + line.len() < MAX_REPLY {
-                self.reply_bytes += line.len() + 1;
+            } else if self.reply_bytes + line_cost(&line) <= MAX_REPLY {
+                self.reply_bytes += line_cost(&line);
                 lines.push(line);
             } else {
                 self.overflowed = true;
@@ -622,6 +632,9 @@ mod tests {
         assert!(parse_layout("x,60000x24,0,0,1").is_none());
         let deep = format!("x,{}80x24,0,0,1{}", "80x24,0,0{".repeat(40), "}".repeat(40));
         assert!(parse_layout(&deep).is_none());
+        // A part bigger than what it divides.
+        assert!(parse_layout("x,80x24,0,0{2000x24,0,0,1,39x24,41,0,2}").is_none());
+        assert!(parse_layout("x,80x24,0,0{40x24,0,0,1,39x24,41,0,2}").is_some());
         let many: Vec<String> = (0..200).map(|i| format!("1x1,0,0,{i}")).collect();
         assert!(parse_layout(&format!("x,80x24,0,0{{{}}}", many.join(","))).is_none());
     }
@@ -641,6 +654,28 @@ mod tests {
                 },
                 Event::Notice(Notice::Exit(None)),
                 Event::End(vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_overflow_fails_only_its_own_reply() {
+        let mut stream = Stream::default();
+        let mut out = Vec::new();
+        stream.feed(b"%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n", &mut out);
+        stream.overflowed = true;
+        stream.feed(b"%error 2 2 1\n%begin 3 3 1\nok\n%end 3 3 1\n", &mut out);
+        assert_eq!(
+            out[1..],
+            [
+                Event::Reply {
+                    ok: false,
+                    lines: vec![]
+                },
+                Event::Reply {
+                    ok: true,
+                    lines: vec![b"ok".to_vec()]
+                },
             ]
         );
     }
