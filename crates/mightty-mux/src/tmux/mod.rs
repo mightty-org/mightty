@@ -35,6 +35,9 @@ const NOTE: &[u8] =
 /// Lines of a tmux pane's history read when it's first shown.
 const HISTORY: u32 = 10_000;
 
+/// Panes shown of one session, at most.
+const MAX_PANES: usize = 512;
+
 /// Bytes typed per `send-keys`, so a long paste doesn't make one huge command.
 const KEYS_PER_COMMAND: usize = 256;
 
@@ -366,7 +369,9 @@ impl Session {
     }
 
     pub fn rename_window(&self, window: u32, name: &str) {
-        self.run(&format!("rename-window -t @{window} {}", quote(name)));
+        // tmux expands formats in the name: `#(...)` would run a command.
+        let name = name.replace('#', "##");
+        self.run(&format!("rename-window -t @{window} {}", quote(&name)));
     }
 
     /// Makes tmux pane `pane` `cells` wide (`Axis::Row`) or high.
@@ -755,6 +760,10 @@ impl Session {
                 }
                 continue;
             }
+            // Each pane is a terminal and a thread: a session can't ask for any number.
+            if state.panes.len() >= MAX_PANES {
+                continue;
+            }
             let pane = self.add_pane(&mux, id, cols, rows);
             state.panes.insert(id, pane);
             state.loading.insert(
@@ -780,6 +789,10 @@ impl Session {
         if cw > 0 && ch > 0 {
             term.set_cell_pixels(cw, ch);
         }
+        // A nonce no shell in tmux knows: what runs there can't fake the
+        // marks of a finished command (see `Term::set_mark_nonce`). Without
+        // randomness, ESC, which ends an OSC and so can't be in one.
+        term.set_mark_nonce(&crate::shell::nonce().unwrap_or_else(|| "\x1b".into()));
         let (input, typed) = mpsc::channel::<Vec<u8>>();
         let queued = Arc::new(AtomicUsize::new(0));
         let pane = Arc::new(Pane {

@@ -11,6 +11,14 @@ const END: &[u8] = b"\x1b\\";
 const MAX_LINE: usize = 16 << 20;
 /// tmux's first line, `%begin` and three numbers, is no longer than this.
 const MAX_FIRST_LINE: usize = 64;
+/// A reply's lines past this many bytes are dropped and it counts as
+/// failed. A pane's history, escapes and all, is well under it.
+const MAX_REPLY: usize = 64 << 20;
+/// What a layout may hold. Each pane is a terminal of the size tmux
+/// gives, so a stream that isn't really tmux mustn't ask for any size or number.
+const MAX_SIZE: u16 = 2000;
+const MAX_PANES: usize = 128;
+const MAX_DEPTH: u32 = 32;
 
 /// Which way a split divides its space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,14 +115,17 @@ pub fn parse_layout(text: &str) -> Option<Layout> {
     // Past the checksum.
     let (_, body) = text.split_once(',')?;
     let mut at = body.as_bytes();
-    let layout = node(&mut at)?;
+    let layout = node(&mut at, 0, &mut 0)?;
     at.is_empty().then_some(layout)
 }
 
-fn node(at: &mut &[u8]) -> Option<Layout> {
-    let cols = number(at)?;
+fn node(at: &mut &[u8], depth: u32, panes: &mut usize) -> Option<Layout> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let cols = number(at).filter(|n| (1..=MAX_SIZE).contains(n))?;
     eat(at, b'x')?;
-    let rows = number(at)?;
+    let rows = number(at).filter(|n| (1..=MAX_SIZE).contains(n))?;
     eat(at, b',')?;
     number::<u32>(at)?; // x
     eat(at, b',')?;
@@ -125,15 +136,16 @@ fn node(at: &mut &[u8]) -> Option<Layout> {
         Some(b',') => {
             *at = &at[1..];
             let id = number(at)?;
-            return Some(Layout::Pane { id, cols, rows });
+            *panes += 1;
+            return (*panes <= MAX_PANES).then_some(Layout::Pane { id, cols, rows });
         }
         _ => return None,
     };
     *at = &at[1..];
-    let mut parts = vec![node(at)?];
+    let mut parts = vec![node(at, depth + 1, panes)?];
     while at.first() == Some(&b',') {
         *at = &at[1..];
-        parts.push(node(at)?);
+        parts.push(node(at, depth + 1, panes)?);
     }
     eat(at, close)?;
     Some(Layout::Split {
@@ -335,6 +347,9 @@ pub struct Stream {
     /// Inside a reply: whether it's to this client's command, what its
     /// `%begin` said (its `%end` says the same), and its lines.
     reply: Option<(bool, Vec<u8>, Vec<Vec<u8>>)>,
+    /// The open reply's size so far, and whether lines were dropped.
+    reply_bytes: usize,
+    overflowed: bool,
     /// The first line has been seen, and was tmux's.
     verified: bool,
     ended: bool,
@@ -417,6 +432,8 @@ impl Stream {
             let closes = |prefix: &[u8]| line.strip_prefix(prefix) == Some(&guard[..]);
             let end = closes(b"%end ");
             if end || closes(b"%error ") {
+                let end = end && !std::mem::take(&mut self.overflowed);
+                self.reply_bytes = 0;
                 if std::mem::take(&mut self.first) {
                     out.push(Event::Attached {
                         ok: end,
@@ -429,8 +446,11 @@ impl Stream {
                     });
                 }
                 self.reply = None;
-            } else {
+            } else if self.reply_bytes + line.len() < MAX_REPLY {
+                self.reply_bytes += line.len() + 1;
                 lines.push(line);
+            } else {
+                self.overflowed = true;
             }
             return None;
         }
@@ -593,6 +613,17 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn layouts_are_bounded() {
+        assert!(parse_layout("x,80x24,0,0,1").is_some());
+        assert!(parse_layout("x,0x24,0,0,1").is_none());
+        assert!(parse_layout("x,60000x24,0,0,1").is_none());
+        let deep = format!("x,{}80x24,0,0,1{}", "80x24,0,0{".repeat(40), "}".repeat(40));
+        assert!(parse_layout(&deep).is_none());
+        let many: Vec<String> = (0..200).map(|i| format!("1x1,0,0,{i}")).collect();
+        assert!(parse_layout(&format!("x,80x24,0,0{{{}}}", many.join(","))).is_none());
     }
 
     #[test]
