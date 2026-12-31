@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use mightty_mux::{Host, Location, Mux, Pane, PaneId, Placement, Reason, SpawnOptions, Status};
+use mightty_mux::{
+    Host, Location, Mux, Pane, PaneId, Placement, Reason, SpawnOptions, Status, tmux,
+};
 use mightty_term::{
     ClipboardRequest, KEY_EVENT_TYPES, MouseMode, NotificationRequest, Occasion, PointerShape, Rgb,
     Term, activated_reply, alive_reply, clipboard_reply, closed_reply,
@@ -47,6 +49,7 @@ use crate::scrollbar::{self, Scrollbar};
 use crate::session::{self, Layout, Session};
 use crate::split::{self, Axis, Direction, Divider, Node, Place, Rect};
 use crate::tabbar::{self, TabBar};
+use crate::tmux_layout;
 use crate::update;
 
 struct App {
@@ -200,6 +203,20 @@ struct Window {
     color: Option<String>,
     /// The divider being dragged.
     dragging: Option<Divider>,
+    /// The tmux window it shows, if it's one of a tmux session's tabs.
+    tmux: Option<TmuxTab>,
+}
+
+/// A tab showing a tmux window (see `App::sync_tmux`).
+#[derive(Clone)]
+struct TmuxTab {
+    /// The pane `tmux -CC` runs in.
+    gateway: PaneId,
+    /// tmux's number for the window.
+    id: u32,
+    name: String,
+    /// Its panes as tmux has them, for the size to ask tmux for.
+    layout: tmux::Layout<PaneId>,
 }
 
 /// One pane shown in a window: its view, drawing and what's on screen.
@@ -536,6 +553,10 @@ impl Host for GuiHost {
     fn pane_notifications(&self, id: PaneId) {
         run_on_main_with(id as usize, on_pane_notifications);
     }
+
+    fn tmux_changed(&self, gateway: PaneId) {
+        run_on_main_with(gateway as usize, on_tmux_changed);
+    }
 }
 
 /// How often the session is saved, when it changed: directories change
@@ -776,6 +797,10 @@ extern "C" fn on_pane_exited(context: *mut c_void) {
     close_surfaces(views.unwrap_or_default());
 }
 
+extern "C" fn on_tmux_changed(context: *mut c_void) {
+    with_app(|app| app.sync_tmux(context as PaneId));
+}
+
 extern "C" fn on_pane_closed(context: *mut c_void) {
     let id = context as PaneId;
     let views = with_app(|app| {
@@ -838,6 +863,7 @@ pub fn run(config: Config) -> io::Result<()> {
         let _ = HOST.set(host.clone());
         mightty_mux::set_default_lang(system_lang());
         let mux = Mux::with_options(host, config.term_options());
+        mux.set_tmux_enabled(config.tmux);
         if let Err(e) = mightty_mux::listen(mux.clone()) {
             eprintln!("mightty: control socket unavailable: {e}");
         }
@@ -1030,6 +1056,7 @@ impl App {
                 zoomed: false,
                 color: None,
                 dragging: None,
+                tmux: None,
             });
             call!(window, c"makeFirstResponder:", view);
             if quick {
@@ -1183,6 +1210,9 @@ impl App {
         };
         if let Some(title) = &s.title_override {
             return format!("{mark}{title}");
+        }
+        if let Some(t) = &self.windows[index].tmux {
+            return format!("{mark}⧉ {}", t.name);
         }
         let title = s
             .pane
@@ -1480,6 +1510,10 @@ impl App {
     /// returned then for the caller to close outside `with_app`.
     fn take_pane(&mut self, view: Id) -> Option<(TakenPane, Option<Id>)> {
         let tab = self.tab_index(view)?;
+        // A tmux session's panes go where tmux puts them.
+        if self.windows[tab].tmux.is_some() {
+            return None;
+        }
         let i = self.surfaces.iter().position(|s| s.view == view)?;
         let window = self.windows[tab].window;
         let surface = self.surfaces.remove(i);
@@ -1708,6 +1742,7 @@ impl App {
             zoomed: false,
             color: None,
             dragging: None,
+            tmux: None,
         });
         if focus {
             let index = self.tabs_of(window).len() - 1;
@@ -1779,6 +1814,13 @@ impl App {
     /// Closes the tab at `index` of `windows`, its window's other tabs
     /// staying; remembered to undo or reopen.
     fn close_tab(&mut self, index: usize) {
+        if let Some(t) = self.windows[index].tmux.clone() {
+            if let Some(session) = self.mux.tmux(t.gateway) {
+                session.kill_window(t.id);
+            }
+            self.sync_tmux(t.gateway);
+            return;
+        }
         let window = self.windows[index].window;
         if let Some(tab) = self.capture_tab(index) {
             // SAFETY: main thread; documented signature.
@@ -2059,6 +2101,9 @@ impl App {
     /// A shell in a new window, or with `tab` in a new tab of the key window.
     /// A new tab of `window`, its shell where the window's is.
     fn new_shell_tab_of(&mut self, window: Id) {
+        if self.new_tmux_window(window) {
+            return;
+        }
         let current = self
             .shown(window)
             .and_then(|w| self.surfaces.iter().find(|s| s.view == w.active));
@@ -2082,6 +2127,9 @@ impl App {
 
     fn new_shell_window(&mut self, tab: bool) {
         let key = self.key_window();
+        if tab && key.is_some_and(|(window, _)| self.new_tmux_window(window)) {
+            return;
+        }
         let current = key.and_then(|(_, view)| self.surfaces.iter().find(|s| s.view == view));
         let cwd = current.and_then(|s| self.cwd_of(s));
         let tab_of = if tab { key.map_or(NIL, |k| k.0) } else { NIL };
@@ -2111,6 +2159,16 @@ impl App {
         let Some(current) = self.surfaces.iter().find(|s| s.view == active) else {
             return;
         };
+        if let Some((gateway, id)) = current.pane.tmux_pane() {
+            if let Some(session) = self.mux.tmux(gateway) {
+                let along = match axis {
+                    Axis::Row => tmux::Axis::Row,
+                    Axis::Column => tmux::Axis::Column,
+                };
+                session.split(id, along);
+            }
+            return;
+        }
         let cwd = self.cwd_of(current);
         // SAFETY: main thread; documented signatures.
         let (frame, scale): (CGRect, f64) = unsafe {
@@ -2674,6 +2732,11 @@ impl App {
     /// for the caller to close outside `with_app`.
     fn close_surface(&mut self, view: Id) -> Option<Id> {
         let i = self.surfaces.iter().position(|s| s.view == view)?;
+        // tmux closes it, and its layout without it comes back.
+        if self.surfaces[i].pane.tmux_pane().is_some() {
+            self.mux.close(self.surfaces[i].pane.id);
+            return None;
+        }
         let window = self.surfaces[i].window;
         let tab = self.tab_index(view)?;
         // A tab's last pane: the tab closes, or the window with its last tab.
@@ -2824,7 +2887,8 @@ impl App {
 
     /// The tab at `index` of `windows`.
     fn capture_tab(&self, index: usize) -> Option<session::Tab> {
-        let w = self.windows.get(index)?;
+        // tmux keeps those: they come back with `tmux -CC attach`.
+        let w = self.windows.get(index).filter(|w| w.tmux.is_none())?;
         let layout = self.capture_layout(&w.tree);
         let focused = w
             .tree
@@ -2977,10 +3041,14 @@ impl App {
         let live: Vec<Arc<Pane>> = if timeout.is_zero() {
             Vec::new()
         } else {
+            // Not tmux's, nor a pane tmux is attached in: closing those detaches.
             panes
                 .into_iter()
                 .filter(|p| {
-                    p.exit_status().is_none() && !self.surfaces.iter().any(|s| s.pane.id == p.id)
+                    p.exit_status().is_none()
+                        && !self.surfaces.iter().any(|s| s.pane.id == p.id)
+                        && p.tmux_pane().is_none()
+                        && p.tmux().is_none()
                 })
                 .collect()
         };
@@ -3378,6 +3446,16 @@ impl App {
             self.dim(window);
         }
         self.refresh_key_hud();
+        let tmux_pane = self
+            .surfaces
+            .iter()
+            .find(|s| s.view == view)
+            .and_then(|s| s.pane.tmux_pane());
+        if let Some((gateway, id)) = tmux_pane
+            && let Some(session) = self.mux.tmux(gateway)
+        {
+            session.select_pane(id);
+        }
     }
 
     /// Places `window`'s panes, resizing those whose size changed (all of
@@ -3414,6 +3492,7 @@ impl App {
         }
         self.dim(window);
         self.update_visibility(window);
+        self.size_tmux(window);
     }
 
     /// Tells the panes in `window`'s tabs whether they may be seen: not if
@@ -3443,6 +3522,7 @@ impl App {
             Err(e) => return show_problems("The configuration wasn't reloaded", &[e]),
         };
         self.mux.set_options(config.term_options());
+        self.mux.set_tmux_enabled(config.tmux);
         // Sizes changed with ⌘+ and ⌘- stay unless the font settings changed.
         let font = |c: &Config| (c.fonts.clone(), c.font_size, c.font_backend, c.ligatures);
         let font_changed = font(&config) != font(&self.config);
@@ -3730,7 +3810,8 @@ impl App {
         let Some(w) = self.shown_mut(window) else {
             return;
         };
-        if matches!(w.tree, Node::Split { .. }) {
+        // tmux sizes its panes: one can't fill the tab without it.
+        if matches!(w.tree, Node::Split { .. }) && w.tmux.is_none() {
             w.zoomed = !w.zoomed;
             self.layout(window, false);
         }
@@ -3771,6 +3852,363 @@ impl App {
         w.tree.set_ratio(&divider.path, ratio);
         let window = w.window;
         self.layout(window, false);
+    }
+}
+
+/// tmux sessions in control mode (`tmux -CC`): their windows as tabs.
+impl App {
+    /// Makes the tabs of the tmux session in pane `gateway` match its
+    /// windows: one per window, after the gateway's tab, split as tmux
+    /// has it. With the session over, its tabs go.
+    fn sync_tmux(&mut self, gateway: PaneId) {
+        let snapshot = self
+            .mux
+            .tmux(gateway)
+            .map(|s| s.snapshot())
+            .unwrap_or_default();
+        let all: Vec<PaneId> = snapshot
+            .windows
+            .iter()
+            .flat_map(|w| w.layout.panes())
+            .collect();
+        let is_ours = |t: &TmuxTab, id: u32| t.gateway == gateway && t.id == id;
+        // Tabs whose window has gone, the last first so indices hold.
+        let gone: Vec<usize> = (0..self.windows.len())
+            .rev()
+            .filter(|&i| {
+                self.windows[i].tmux.as_ref().is_some_and(|t| {
+                    t.gateway == gateway && !snapshot.windows.iter().any(|w| w.id == t.id)
+                })
+            })
+            .collect();
+        for index in gone {
+            self.drop_tmux_tab(index, &all, gateway);
+        }
+        let Some(home) = self
+            .surfaces
+            .iter()
+            .find(|s| s.pane.id == gateway)
+            .map(|s| s.window)
+        else {
+            return;
+        };
+        let mut show = None;
+        for w in &snapshot.windows {
+            let existing = self
+                .windows
+                .iter()
+                .position(|t| t.tmux.as_ref().is_some_and(|t| is_ours(t, w.id)));
+            if existing.is_none() && !self.add_tmux_tab(home, gateway, w) {
+                continue;
+            }
+            if existing.is_none() && snapshot.current == Some(w.id) {
+                show = Some(w.id);
+            }
+            if let Some(index) = self
+                .windows
+                .iter()
+                .position(|t| t.tmux.as_ref().is_some_and(|t| is_ours(t, w.id)))
+            {
+                self.mirror_tmux(index, w, &all);
+            }
+        }
+        // A window tmux made current as it came (the first, or a new one): shown.
+        if let Some(id) = show {
+            let tabs = self.tabs_of(home);
+            if let Some(at) = tabs.iter().position(|&t| {
+                self.windows[t]
+                    .tmux
+                    .as_ref()
+                    .is_some_and(|t| is_ours(t, id))
+            }) {
+                self.select_tab(home, at);
+            }
+        }
+        self.update_tab_bar(home);
+    }
+
+    /// A tab in `home` for tmux window `w`, after the gateway's tab and the
+    /// session's others. False if its first pane isn't there.
+    fn add_tmux_tab(&mut self, home: Id, gateway: PaneId, w: &tmux::Window) -> bool {
+        let Some(pane) = w.layout.panes().first().and_then(|&id| self.mux.pane(id)) else {
+            return false;
+        };
+        if self.shown(home).is_none() {
+            return false;
+        }
+        self.add_tab(home, pane, false, false);
+        let index = self.windows.len() - 1;
+        self.windows[index].tmux = Some(TmuxTab {
+            gateway,
+            id: w.id,
+            name: w.name.clone(),
+            layout: w.layout.clone(),
+        });
+        let tabs = self.tabs_of(home);
+        let session_tab = |app: &Self, t: usize| {
+            app.windows[t]
+                .tmux
+                .as_ref()
+                .is_some_and(|x| x.gateway == gateway)
+                || app.windows[t].tree.leaves().iter().any(|&v| {
+                    app.surfaces
+                        .iter()
+                        .any(|s| s.view == v && s.pane.id == gateway)
+                })
+        };
+        let from = tabs.len() - 1;
+        if let Some(after) = tabs[..from].iter().rposition(|&t| session_tab(self, t))
+            && after + 1 < from
+        {
+            self.move_tab(home, from, after + 1);
+        }
+        true
+    }
+
+    /// Makes tab `index` show tmux window `w`'s panes, split as tmux has
+    /// them. `all` is every pane of the session, to tell a pane that moved
+    /// to another of its windows from one that's gone.
+    fn mirror_tmux(&mut self, index: usize, w: &tmux::Window, all: &[PaneId]) {
+        let (window, root) = (self.windows[index].window, self.windows[index].root);
+        let mut views = Vec::new();
+        for id in w.layout.panes() {
+            let shown = self
+                .surfaces
+                .iter()
+                .find(|s| s.pane.id == id && s.window == window)
+                .map(|s| s.view);
+            let view = match shown {
+                Some(view) => view,
+                None => {
+                    let Some(pane) = self.mux.pane(id) else {
+                        return;
+                    };
+                    // SAFETY: main thread; documented signatures.
+                    let (frame, scale): (CGRect, f64) = unsafe {
+                        (
+                            send_rect(root, c"bounds"),
+                            msg!(window, c"backingScaleFactor"),
+                        )
+                    };
+                    let renderer = self.new_renderer(scale);
+                    self.add_surface(window, frame, renderer, pane, false, false)
+                }
+            };
+            views.push((id, view));
+        }
+        let view_of = |id: PaneId| views.iter().find(|v| v.0 == id).map(|v| v.1);
+        let (Some(layout), Some(metrics)) = (
+            w.layout.map(&mut |id| view_of(id)),
+            self.tmux_metrics(window),
+        ) else {
+            return;
+        };
+        let tree = tmux_layout::tree(&layout, &metrics);
+        let leaves = tree.leaves();
+        let tab = &mut self.windows[index];
+        let old = mem::replace(&mut tab.tree, tree).leaves();
+        tab.tmux = Some(TmuxTab {
+            gateway: tab.tmux.as_ref().map_or(0, |t| t.gateway),
+            id: w.id,
+            name: w.name.clone(),
+            layout: w.layout.clone(),
+        });
+        let lost_active = !leaves.contains(&tab.active);
+        if lost_active {
+            tab.active = w.active.and_then(view_of).unwrap_or(leaves[0]);
+        }
+        let (shown, active) = (tab.shown, tab.active);
+        for view in old.into_iter().filter(|v| !leaves.contains(v)) {
+            let Some(i) = self.surfaces.iter().position(|s| s.view == view) else {
+                continue;
+            };
+            if all.contains(&self.surfaces[i].pane.id) {
+                continue; // in another of the session's tabs now
+            }
+            let surface = self.surfaces.remove(i);
+            // SAFETY: main thread; the window's content view holds the container.
+            unsafe { call!(surface.container, c"removeFromSuperview") };
+        }
+        self.layout(window, false);
+        if shown && lost_active {
+            self.focus(active);
+        }
+    }
+
+    /// Takes away tab `index`, whose tmux window has gone; showing the
+    /// gateway's tab instead, if it was shown.
+    fn drop_tmux_tab(&mut self, index: usize, all: &[PaneId], gateway: PaneId) {
+        let window = self.windows[index].window;
+        let leaves = self.windows[index].tree.leaves();
+        let was_shown = self.windows[index].shown;
+        let at = self
+            .tabs_of(window)
+            .iter()
+            .position(|&t| t == index)
+            .unwrap_or(0);
+        self.windows.remove(index);
+        for view in leaves {
+            let Some(i) = self.surfaces.iter().position(|s| s.view == view) else {
+                continue;
+            };
+            if all.contains(&self.surfaces[i].pane.id) {
+                continue;
+            }
+            let surface = self.surfaces.remove(i);
+            // SAFETY: main thread; the window's content view holds the container.
+            unsafe { call!(surface.container, c"removeFromSuperview") };
+        }
+        let tabs = self.tabs_of(window);
+        if tabs.is_empty() {
+            // SAFETY: main thread; a live NSWindow.
+            unsafe { call!(window, c"close") };
+        } else if was_shown {
+            let home = tabs.iter().position(|&t| {
+                self.windows[t].tree.leaves().iter().any(|&v| {
+                    self.surfaces
+                        .iter()
+                        .any(|s| s.view == v && s.pane.id == gateway)
+                })
+            });
+            self.select_tab(window, home.unwrap_or(at.min(tabs.len() - 1)));
+        } else {
+            self.update_tab_bar(window);
+        }
+    }
+
+    /// Cell, padding and gap sizes in `window`, in points.
+    fn tmux_metrics(&self, window: Id) -> Option<tmux_layout::Metrics> {
+        let s = self.surfaces.iter().find(|s| s.window == window)?;
+        let scale = s.renderer.scale();
+        let (cw, ch) = s.renderer.cell_size();
+        let (px, py) = s.renderer.padding_px();
+        Some(tmux_layout::Metrics {
+            cell: (f64::from(cw) / scale, f64::from(ch) / scale),
+            padding: (px / scale, py / scale),
+            gap: GAP,
+        })
+    }
+
+    /// When `window` shows a tmux window: tells tmux it's the current one,
+    /// and the size that fits.
+    fn size_tmux(&self, window: Id) {
+        let Some(w) = self.shown(window) else {
+            return;
+        };
+        let Some(t) = &w.tmux else {
+            return;
+        };
+        let (Some(session), Some(metrics)) = (self.mux.tmux(t.gateway), self.tmux_metrics(window))
+        else {
+            return;
+        };
+        let bounds = self.pane_bounds(window, w.root);
+        let (cols, rows) =
+            tmux_layout::client_size(&t.layout, bounds.width, bounds.height, &metrics);
+        session.select_window(t.id);
+        session.resize(cols, rows);
+    }
+
+    /// A new tab in `window`, when it shows a tmux window: a new tmux
+    /// window. False if it doesn't.
+    fn new_tmux_window(&self, window: Id) -> bool {
+        let Some(t) = self.shown(window).and_then(|w| w.tmux.as_ref()) else {
+            return false;
+        };
+        if let Some(session) = self.mux.tmux(t.gateway) {
+            session.new_window();
+        }
+        true
+    }
+
+    /// A divider of a tmux window's tab was let go: tmux resizes the pane
+    /// beside it to match, and its layout comes back.
+    fn dragged_tmux_divider(&self, root: Id, divider: &Divider) {
+        let Some(w) = self.windows.iter().find(|w| w.root == root && w.shown) else {
+            return;
+        };
+        let Some(t) = &w.tmux else {
+            return;
+        };
+        let Some(Node::Split { first, .. }) = tmux_layout::at_path(&w.tree, &divider.path) else {
+            return;
+        };
+        let Some(view) = tmux_layout::edge_pane(first, divider.axis) else {
+            return;
+        };
+        let Some(s) = self.surfaces.iter().find(|s| s.view == view) else {
+            return;
+        };
+        let (Some(session), Some((_, id))) = (self.mux.tmux(t.gateway), s.pane.tmux_pane()) else {
+            return;
+        };
+        let (cols, rows) = s.grid_size();
+        match divider.axis {
+            Axis::Row => session.resize_pane(id, tmux::Axis::Row, cols),
+            Axis::Column => session.resize_pane(id, tmux::Axis::Column, rows),
+        }
+    }
+
+    /// The panes in `window` tmux is attached in, in control mode.
+    fn tmux_sessions_in(&self, window: Id) -> Vec<PaneId> {
+        self.surfaces
+            .iter()
+            .filter(|s| s.window == window && s.pane.tmux().is_some())
+            .map(|s| s.pane.id)
+            .collect()
+    }
+}
+
+thread_local! {
+    /// Windows to close once the tmux sessions in them have been told to end.
+    static CLOSE_AFTER_KILL: RefCell<Vec<Id>> = const { RefCell::new(Vec::new()) };
+}
+
+extern "C" fn close_after_kill(_: *mut c_void) {
+    for window in CLOSE_AFTER_KILL.with_borrow_mut(mem::take) {
+        // Unless it closed meanwhile.
+        if with_app(|app| app.open.contains(&window)).unwrap_or(false) {
+            // SAFETY: main thread; an open NSWindow.
+            unsafe { call!(window, c"close") };
+        }
+    }
+}
+
+/// Before closing `window`, with tmux attached in `gateways`: detach,
+/// leaving tmux's programs running, or end the sessions.
+fn ask_detach(window: Id, gateways: Vec<PaneId>) {
+    let names: Vec<String> = with_app(|app| {
+        gateways
+            .iter()
+            .filter_map(|&g| app.mux.tmux(g))
+            .map(|s| s.snapshot().name)
+            .collect()
+    })
+    .unwrap_or_default();
+    let detail = match names.as_slice() {
+        [one] => format!(
+            "The tmux session “{one}” goes on running, with its programs, for `tmux -CC attach`. Kill Session ends them."
+        ),
+        _ => "The tmux sessions go on running, with their programs, for `tmux -CC attach`. Kill Sessions ends them.".to_owned(),
+    };
+    // SAFETY: main thread; a live NSWindow; documented signatures.
+    unsafe {
+        let alert: Id = msg!(new_object(c"NSAlert"), c"autorelease");
+        call!(alert, c"setMessageText:", nsstring("Detach from tmux?"));
+        call!(alert, c"setInformativeText:", nsstring(&detail));
+        let _: Id = msg!(alert, c"addButtonWithTitle:", nsstring("Detach"));
+        let kill: Id = msg!(
+            alert,
+            c"addButtonWithTitle:",
+            nsstring(if names.len() > 1 {
+                "Kill Sessions"
+            } else {
+                "Kill Session"
+            })
+        );
+        call!(kill, c"setHasDestructiveAction:", YES);
+        let _: Id = msg!(alert, c"addButtonWithTitle:", nsstring("Cancel"));
+        ask(window, alert, Asking::CloseTmux(gateways));
     }
 }
 
@@ -3865,6 +4303,9 @@ enum Asking {
     DeletePassword(PaneId, String),
     /// Something to read; OK only closes it.
     Notice,
+    /// Closing a window a tmux session is attached in, by the panes
+    /// `tmux -CC` runs in: detach, or end the sessions.
+    CloseTmux(Vec<PaneId>),
 }
 
 thread_local! {
@@ -3966,6 +4407,26 @@ fn answer(window: Id, asking: Asking, response: isize) {
         // `close` skips windowShouldClose:, which asked already.
         // SAFETY: main thread; the window is live while its sheet is.
         Asking::CloseWindow if response == ALERT_FIRST_BUTTON => unsafe { call!(window, c"close") },
+        Asking::CloseTmux(gateways) if response != ALERT_THIRD_BUTTON => {
+            let kill = response == ALERT_SECOND_BUTTON;
+            with_app(|app| {
+                for session in gateways.iter().filter_map(|&g| app.mux.tmux(g)) {
+                    if kill {
+                        session.kill();
+                    } else {
+                        session.leave();
+                    }
+                }
+            });
+            if kill {
+                // Once tmux has the command: closing the window hangs up on it.
+                CLOSE_AFTER_KILL.with_borrow_mut(|w| w.push(window));
+                run_on_main_after(Duration::from_millis(300), close_after_kill);
+            } else {
+                // SAFETY: main thread; the window is live while its sheet is.
+                unsafe { call!(window, c"close") };
+            }
+        }
         Asking::Clipboard(id, request) => {
             if let Some(view) = view_of(id) {
                 with_surface(view, |s| {
@@ -5213,11 +5674,13 @@ fn on_tab_click(bar: Id, click: tabbar::Click) {
         }
         tabbar::Click::Rename(i) => drop(with_app(|app| {
             app.select_tab(window, i);
-            let active = app.windows[tab(app, i)?].active;
+            let t = tab(app, i)?;
+            let active = app.windows[t].active;
             let s = app.surfaces.iter().find(|s| s.view == active)?;
-            let text = match &s.title_override {
-                Some(title) => title.clone(),
-                None => s
+            let text = match (&s.title_override, &app.windows[t].tmux) {
+                (Some(title), _) => title.clone(),
+                (None, Some(tmux_tab)) => tmux_tab.name.clone(),
+                (None, None) => s
                     .pane
                     .term
                     .lock()
@@ -5249,8 +5712,16 @@ fn on_tab_click(bar: Id, click: tabbar::Click) {
             }
         }
         tabbar::Click::Retitle(i, text) => drop(with_app(|app| {
-            let active = app.windows[tab(app, i)?].active;
-            if let Some(text) = text {
+            let t = tab(app, i)?;
+            let active = app.windows[t].active;
+            if let (Some(text), Some(tmux_tab)) = (&text, app.windows[t].tmux.clone()) {
+                // tmux names its windows: the name comes back from it.
+                if !text.is_empty()
+                    && let Some(session) = app.mux.tmux(tmux_tab.gateway)
+                {
+                    session.rename_window(tmux_tab.id, text);
+                }
+            } else if let Some(text) = text {
                 let s = app.surfaces.iter_mut().find(|s| s.view == active)?;
                 s.title_override = (!text.is_empty()).then_some(text);
                 s.title.clear();
@@ -6250,6 +6721,13 @@ impl Surface {
 
     /// Sends input to the pane and jumps back to the live screen.
     fn write(&mut self, bytes: &[u8]) {
+        // tmux reads what's typed here as commands: only Esc, to detach.
+        if let Some(session) = self.pane.tmux() {
+            if bytes == b"\x1b" {
+                session.detach();
+            }
+            return;
+        }
         let _ = self.pane.write(bytes);
         self.key_selection = None;
         if BEHAVIOUR.get().password_mask {
@@ -8014,10 +8492,12 @@ unsafe fn register_split_class() -> Id {
     }
     extern "C" fn mouse_up(view: Id, _: Sel, _event: Id) {
         with_app(|app| {
-            app.windows
-                .iter_mut()
-                .find(|w| w.root == view && w.shown)
-                .map(|w| w.dragging = None)
+            let w = app.windows.iter_mut().find(|w| w.root == view && w.shown)?;
+            let divider = w.dragging.take()?;
+            if w.tmux.is_some() {
+                app.dragged_tmux_divider(view, &divider);
+            }
+            Some(())
         });
     }
     /// Resize pointers over the dividers.
@@ -8273,6 +8753,11 @@ unsafe fn register_delegate_class() -> Id {
     }
     /// The close button, ⌘⇧W and a tab's ×.
     extern "C" fn should_close(_: Id, _: Sel, window: Id) -> Bool {
+        let sessions = with_app(|app| app.tmux_sessions_in(window)).unwrap_or_default();
+        if !sessions.is_empty() {
+            ask_detach(window, sessions);
+            return NO;
+        }
         let question = with_app(|app| {
             let views: Vec<Id> = app
                 .surfaces
@@ -8296,7 +8781,13 @@ unsafe fn register_delegate_class() -> Id {
         const TERMINATE_CANCEL: usize = 0;
         const TERMINATE_NOW: usize = 1;
         let question = with_app(|app| {
-            let views: Vec<Id> = app.surfaces.iter().map(|s| s.view).collect();
+            // Quitting detaches from tmux: its programs go on.
+            let views: Vec<Id> = app
+                .surfaces
+                .iter()
+                .filter(|s| s.pane.tmux_pane().is_none() && s.pane.tmux().is_none())
+                .map(|s| s.view)
+                .collect();
             app.close_question(&views)
         });
         let Some(running) = question.flatten() else {

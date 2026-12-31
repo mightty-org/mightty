@@ -30,6 +30,7 @@ mod settings;
 mod snapshot;
 mod split;
 mod tabbar;
+mod tmux_layout;
 mod update;
 
 pub use app::run;

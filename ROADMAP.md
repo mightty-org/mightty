@@ -21,7 +21,6 @@ These are possible, but there's little to gain for now.
 |---|---|
 | Text sizing (OSC 66) | Few programs use it yet. |
 | Clipboard with types (OSC 5522) | Few programs use it, and OSC 52 covers what they need. |
-| tmux control mode | A large feature, used by few people. |
 | Installing terminfo on ssh hosts | Mightty reports itself as `xterm-256color`, which every host already knows. |
 | Screen checksums (DECRQCRA, XTCHECKSUM) | Used by terminal test suites, not by programs. |
 | ⌘Z to undo an edit in the command | ⌘Z already reopens a closed tab. Ctrl-_ undoes in zsh and bash. |

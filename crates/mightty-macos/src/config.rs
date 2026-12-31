@@ -53,6 +53,8 @@ pub struct Config {
     pub applescript: bool,
     /// `macos-passwords`: passwords saved in the keychain can be typed at prompts.
     pub passwords: bool,
+    /// `tmux-integration`: `tmux -CC` shows tmux's windows as tabs.
+    pub tmux: bool,
     /// `undo-timeout`: how long a closed pane's shell keeps running, for ⌘Z to bring it back.
     pub undo_timeout: std::time::Duration,
     /// `notify-on-command-finish`: commands finishing in panes you aren't
@@ -596,6 +598,7 @@ impl Default for Config {
             auto_secure_input: true,
             applescript: true,
             passwords: true,
+            tmux: true,
             undo_timeout: std::time::Duration::from_secs(5),
             notify_finish: true,
             notify_finish_after: std::time::Duration::from_secs(10),
@@ -1030,6 +1033,19 @@ const SETTINGS: &[Setting] = &[
             Ok(())
         },
         get: |c| Some(c.passwords.to_string()),
+    },
+    Setting {
+        name: "tmux-integration",
+        value: "BOOL",
+        help: "show a tmux session's windows as tabs and its panes as splits when you run tmux -CC, here or \
+               on a remote machine over ssh; typing, splits, new tabs and closing go to tmux, and closing \
+               the window detaches; off, tmux -CC shows its protocol as text",
+        color: false,
+        set: |c, v| {
+            c.tmux = v.parse().map_err(|_| "expects true or false")?;
+            Ok(())
+        },
+        get: |c| Some(c.tmux.to_string()),
     },
     Setting {
         name: "undo-timeout",
